@@ -61,11 +61,11 @@ struct Candidate {
     failures: u8,
 }
 fn candidates(first_v6: bool, prefer_h2: bool, allow_v6: bool, allow_v4: bool) -> VecDeque<Candidate> {
-    let mut v4: Vec<_> = ["162.159.198.2","162.159.198.1"].iter().chain(prober::MASQUE_GATEWAYS_V4.iter())
-        .filter_map(|s| s.parse::<IpAddr>().ok()).collect();
-    let mut v6: Vec<_> = prober::MASQUE_GATEWAYS_V6.iter().filter_map(|s| s.parse::<IpAddr>().ok()).collect();
-    // Bounded samples of the pinned upstream consumer WARP prefix.
-    for i in 2..=64 { v6.push(std::net::Ipv6Addr::new(0x2606,0x4700,0x103,0,0,0,0,i).into()); }
+    let (mut v4, mut v6): (Vec<IpAddr>,Vec<IpAddr>) = include_str!("neom-peers.txt").lines()
+        .map(str::trim)
+        .filter(|s| !s.starts_with('#') && !s.is_empty())
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .partition(IpAddr::is_ipv4);
     if allow_v6 && !allow_v4 {
         let prefix = std::env::args().find_map(|arg| {
             arg.strip_prefix("--neom-nat64=")?.parse::<std::net::Ipv6Addr>().ok()
