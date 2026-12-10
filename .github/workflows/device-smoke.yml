@@ -1,0 +1,56 @@
+name: Install and cold-start published ARM64 preview
+on:
+  push:
+    branches: [neom-development]
+    paths: [.github/workflows/device-smoke.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Download verified device-test APK
+        run: |
+          curl -fL --retry 2 https://github.com/ilioner1/neong/releases/download/neong-v0.2.0-device-test.1/neong-arm64-v8a.apk -o preview.apk
+          echo 'f4f2852f8e7ea52278ef11ccf22d3e37d4543a181cab4b856ce804efc377a0fe  preview.apk' | sha256sum -c -
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator system-images;android-30;google_apis;x86_64 build-tools;35.0.0'
+      - name: Boot Google APIs emulator and test ARM translation
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          sudo chmod a+rw /dev/kvm
+          echo no | avdmanager create avd -n neom-test -k 'system-images;android-30;google_apis;x86_64' --force
+          "$ANDROID_HOME/emulator/emulator" -avd neom-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 300 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r" | grep -qx 1; do sleep 2; done'
+          adb shell getprop ro.product.cpu.abilist | tee abi.txt
+          grep -q arm64-v8a abi.txt
+          adb install --abi arm64-v8a -r preview.apk
+          pkg=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging preview.apk | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          test -n "$pkg"
+          activity=$(adb shell cmd package resolve-activity --brief "$pkg" | tr -d '\r' | tail -1)
+          adb shell input keyevent 82
+          adb shell am force-stop "$pkg"
+          adb logcat -c
+          adb shell am start -W -n "$activity" | tee cold-start.txt
+          grep -q 'Status: ok' cold-start.txt
+          sleep 10
+          adb shell pidof "$pkg"
+          adb logcat -b crash -d > crash.txt
+          if grep -F "$pkg" crash.txt; then exit 1; fi
+          adb shell dumpsys meminfo "$pkg" > meminfo.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: emulator-smoke-report
+          path: |
+            abi.txt
+            cold-start.txt
+            crash.txt
+            meminfo.txt
+            emulator.log
