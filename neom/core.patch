@@ -151,3 +151,59 @@
 +}
  
  async fn relay_direct(client: TcpStream, remote: TcpStream, linger: Duration) {
+--- a/aether/src/quic.rs
++++ b/aether/src/quic.rs
+@@ -109,6 +109,7 @@
+             ctrl_tx,
+         },
+-        Internals {
+-            outbound_rx,
++        Internals {
++            neom_metrics: crate::neom::MEASUREMENTS.try_with(Clone::clone).ok(),
++            outbound_rx,
+             inbound_tx,
+             ctrl_rx,
+@@ -117,5 +118,6 @@
+ }
+ 
+-pub struct Internals {
++pub struct Internals {
++    pub(crate) neom_metrics: Option<Arc<parking_lot::Mutex<crate::neom::TransportMeasurements>>>,
+     outbound_rx: mpsc::Receiver<Vec<u8>>,
+     inbound_tx: mpsc::Sender<Vec<u8>>,
+@@ -389,6 +391,11 @@
+             biased;
+ 
+-            _ = keepalive_interval.tick() => {
+-                if conn.is_established() {
++            _ = keepalive_interval.tick() => {
++                if conn.is_established() {
++                    if let Some(metrics) = &internals.neom_metrics {
++                        if let Some(path) = conn.path_stats().find(|p| p.active) {
++                            metrics.lock().observe(path.rtt, Some((path.lost,path.sent)));
++                        }
++                    }
+                     if let Err(e) = conn.send_ack_eliciting() {
+                         log::debug!("keepalive ping failed: {e}");
+--- a/aether/src/masque_h2.rs
++++ b/aether/src/masque_h2.rs
+@@ -392,5 +392,6 @@
+     ready_tx: Option<oneshot::Sender<()>>,
+ ) -> Result<()> {
+-    let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
++    let metrics = internals.neom_metrics.clone();
++    let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
+     let quiet = cfg.quiet;
+     let data_check = data_check_enabled();
+@@ -569,6 +570,9 @@
+                 match pong {
+                     Ok(_) => {
+-                        awaiting_pong = false;
+-                        pong_deadline = None;
++                        awaiting_pong = false;
++                        if let (Some(metrics), Some(sent)) = (&metrics, pong_deadline.and_then(|d| d.checked_sub(keepalive_timeout))) {
++                            metrics.lock().observe(sent.elapsed(), None);
++                        }
++                        pong_deadline = None;
+                         log::debug!("[h2] keepalive pong received");
+                     }

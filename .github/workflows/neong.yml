@@ -122,9 +122,85 @@ jobs:
             SHA256SUMS
           if-no-files-found: error
 
+  device_test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: neong-arm64-v8a
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator system-images;android-30;google_apis;x86_64 build-tools;35.0.0'
+      - name: Compare cold launches on the same Android image
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          sha256sum -c SHA256SUMS
+          curl -fL --retry 2 -o baseline.apk https://github.com/ilioner1/neong/releases/download/neong-v0.1.6/neong-arm64-v8a.apk
+          echo 'ed769c63f770c4fc8e5eaf8f10aac4e47a260efa7c0c5dc130e28a095925dab3  baseline.apk' | sha256sum -c -
+          sudo chmod a+rw /dev/kvm
+          echo no | avdmanager create avd -n neom-test -k 'system-images;android-30;google_apis;x86_64' --force
+          "$ANDROID_HOME/emulator/emulator" -avd neom-test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 300 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r" | grep -qx 1; do sleep 2; done'
+          adb shell getprop ro.product.cpu.abilist | grep arm64-v8a
+          adb shell input keyevent 82
+          for apk in baseline.apk neong-arm64-v8a.apk; do
+            pkg=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+            test -n "$pkg"
+            adb install --abi arm64-v8a "$apk"
+            activity=$(adb shell cmd package resolve-activity --brief "$pkg" | tr -d '\r' | tail -1)
+            adb logcat -c
+            for attempt in 1 2 3 4 5; do
+              adb shell am force-stop "$pkg"
+              adb shell am start -W -n "$activity" | tee "$apk-$attempt.txt"
+              grep -q 'Status: ok' "$apk-$attempt.txt"
+              sleep 2
+              adb shell pidof "$pkg"
+            done
+            adb shell input keyevent KEYCODE_SLEEP
+            sleep 2
+            adb shell input keyevent KEYCODE_WAKEUP
+            adb shell wm dismiss-keyguard
+            adb shell pidof "$pkg"
+            adb shell dumpsys meminfo "$pkg" > "$apk-memory.txt"
+            adb logcat -b crash -d > "$apk-crash.txt"
+            if grep -F "$pkg" "$apk-crash.txt"; then exit 1; fi
+            adb uninstall "$pkg"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: device-test-results
+          path: |
+            *.txt
+            emulator.log
+
+  publish_device_test:
+    if: github.ref == 'refs/heads/neom-development' && startsWith(github.event.head_commit.message, 'Ship device-test.2')
+    needs: device_test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: neong-arm64-v8a
+      - name: Release the tested APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create neong-v0.2.0-device-test.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title 'NEOM Android ARM64 device-test 2' \
+            --notes 'Experimental debug signer. Verified build, source-core comparison, Android unit tests, emulator installation, repeated cold launches and screen wake. Field validation on Iranian carriers and physical ARM64 phones remains outstanding. Back up profiles before replacing a differently signed build.' neong-arm64-v8a.apk SHA256SUMS
+
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_preview
-    needs: build
+    needs: device_test
     runs-on: ubuntu-latest
     permissions:
       contents: write

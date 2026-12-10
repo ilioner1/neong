@@ -5,6 +5,28 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use crate::neom_score::{Samples, group};
 
+tokio::task_local! {
+    pub(crate) static MEASUREMENTS: Arc<parking_lot::Mutex<TransportMeasurements>>;
+}
+#[derive(Default)]
+pub(crate) struct TransportMeasurements {
+    latency: Samples,
+    packets: Option<(usize,usize)>,
+    loss_penalty: u64,
+}
+impl TransportMeasurements {
+    pub(crate) fn observe(&mut self, rtt: Duration, packets: Option<(usize,usize)>) {
+        self.latency.observe(rtt.as_millis().max(1) as u64);
+        if let Some((lost,sent))=packets {
+            let (old_lost,old_sent)=self.packets.unwrap_or_default();
+            let delta=sent.saturating_sub(old_sent);
+            if delta>0 {
+                self.loss_penalty=(100*lost.saturating_sub(old_lost)/delta).min(100) as u64;
+            }
+            self.packets=packets;
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct Traffic {
     pub up: AtomicU64,
@@ -23,11 +45,14 @@ struct Live {
     samples: Samples,
     checked: Instant,
     handshake_ms: u64,
+    transport: Arc<parking_lot::Mutex<TransportMeasurements>>,
     last_bytes: (u64,u64),
     last_sample: Instant,
     traffic: Arc<Traffic>,
     active: bool,
     healthy: bool,
+    health_failures: u8,
+    peak_bps: u64,
 }
 struct Candidate {
     ip: IpAddr,
@@ -36,7 +61,8 @@ struct Candidate {
     failures: u8,
 }
 fn candidates(first_v6: bool, prefer_h2: bool, allow_v6: bool, allow_v4: bool) -> VecDeque<Candidate> {
-    let mut v4: Vec<_> = prober::MASQUE_GATEWAYS_V4.iter().filter_map(|s| s.parse::<IpAddr>().ok()).collect();
+    let mut v4: Vec<_> = ["162.159.198.2","162.159.198.1"].iter().chain(prober::MASQUE_GATEWAYS_V4.iter())
+        .filter_map(|s| s.parse::<IpAddr>().ok()).collect();
     let mut v6: Vec<_> = prober::MASQUE_GATEWAYS_V6.iter().filter_map(|s| s.parse::<IpAddr>().ok()).collect();
     // Bounded samples of the pinned upstream consumer WARP prefix.
     for i in 2..=64 { v6.push(std::net::Ipv6Addr::new(0x2606,0x4700,0x103,0,0,0,0,i).into()); }
@@ -88,18 +114,25 @@ async fn measure(stack: &netstack::StackHandle) -> Result<u64> {
 }
 async fn open(identity: &account::Identity, ip: IpAddr, h2: bool) -> Result<Live> {
     let started = Instant::now();
-    let hop = establish_masque(identity, SocketAddr::new(ip,443), tls::session_ech(), h2,
+    let transport: Arc<parking_lot::Mutex<TransportMeasurements>> = Arc::default();
+    let hop = MEASUREMENTS.scope(Arc::clone(&transport),establish_masque(identity, SocketAddr::new(ip,443), tls::session_ech(), h2,
         if h2 { H2_TUNNEL_MTU } else { TUNNEL_MTU }, quic::MAX_DATAGRAM_SIZE, true,
-        Duration::from_secs(5),"NEOM").await?;
+        Duration::from_secs(5),"NEOM")).await?;
     let handshake_ms = started.elapsed().as_millis() as u64;
     let mut samples = Samples::default();
     samples.observe(measure(&hop.stack).await?);
-    Ok(Live {hop,ip,h2,samples,handshake_ms,last_bytes:(0,0),last_sample:Instant::now(),checked:Instant::now(),traffic:Arc::default(),active:false,healthy:true})
+    Ok(Live {hop,ip,h2,samples,handshake_ms,transport,last_bytes:(0,0),last_sample:Instant::now(),checked:Instant::now(),traffic:Arc::default(),active:false,healthy:true,health_failures:0,peak_bps:0})
 }
 fn regroup(paths: &mut [Live]) {
     let indices: Vec<_> = (0..paths.len()).filter(|&i| paths[i].healthy && !paths[i].hop.exit.is_finished()).collect();
-    let metrics: Vec<_> = indices.iter().map(|&i| (&paths[i].samples,paths[i].active)).collect();
+    let readings: Vec<_> = indices.iter().map(|&i| paths[i].transport.lock()).collect();
+    let metrics: Vec<_> = indices.iter().zip(&readings).map(|(&i,measured)| {
+        let latency = if measured.latency.smoothed > 0 { &measured.latency } else { &paths[i].samples };
+        (latency,paths[i].active)
+    }).collect();
     let chosen: Vec<_> = group(&metrics,6).into_iter().map(|i| indices[i]).collect();
+    drop(metrics);
+    drop(readings);
     for (i,p) in paths.iter_mut().enumerate() { p.active = chosen.contains(&i); }
 }
 pub(crate) async fn run(identity: account::Identity, listeners: Listeners, family: &str) -> Result<()> {
@@ -120,6 +153,7 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
         }
     }
     let identity = Arc::new(identity);
+    log::info!("NEOM discovery started");
     let mut paths: Vec<Live> = Vec::new();
     let mut checks = JoinSet::new();
     let mut probes = JoinSet::new();
@@ -131,6 +165,9 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
     let mut last_stats = Instant::now();
     let mut last_probe = Instant::now();
     let mut last_failure = "none";
+    let mut consecutive_failures = 0u32;
+    let mut scan_after = Instant::now();
+    let mut last_scan_unix = 0u64;
     let mut replacements = 0u64;
     let mut last_group = HashSet::new();
     loop {
@@ -147,7 +184,7 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                     }
                 }
                 // Keep at most six active sessions, two spares and two handshakes.
-                if probes.len() < 2 && (paths.len() < 8 || last_probe.elapsed() >= Duration::from_secs(30)) {
+                if Instant::now() >= scan_after && probes.len() < 2 && (paths.len() < 8 || last_probe.elapsed() >= Duration::from_secs(30)) {
                     let pos = queue.iter().position(|c| c.due <= Instant::now() && !probing.contains(&c.ip) && !paths.iter().any(|p| p.ip==c.ip));
                     if let Some(pos) = pos {
                         let c = queue.remove(pos).unwrap();
@@ -155,27 +192,49 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                         let id = Arc::clone(&identity);
                         probes.spawn(async move {
                             let result = tokio::time::timeout(Duration::from_secs(10),open(&id,c.ip,c.h2)).await;
-                            (c,result.ok().and_then(Result::ok))
+                            let outcome=match result {
+                                Err(_) => Err("startup timeout"),
+                                Ok(Ok(path)) => Ok(path),
+                                Ok(Err(error)) => {
+                                    let message=error.to_string().to_ascii_lowercase();
+                                    Err(if message.contains("429") { "rate limited" }
+                                    else if message.contains("connect-ip status 400") { "CONNECT-IP 400" }
+                                    else if message.contains("cert") || message.contains("tls") { "TLS handshake" }
+                                    else if message.contains("trace") || message.contains("validation") { "data-plane validation" }
+                                    else if message.contains("timed out") { "startup timeout" }
+                                    else if c.h2 { "H2 setup" } else { "QUIC setup" })
+                                }
+                            };
+                            (c,outcome)
                         });
                         scanned += 1;
                         last_probe = Instant::now();
+                        last_scan_unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                     }
                 }
                 if last_stats.elapsed() >= Duration::from_secs(15) {
                     let current: HashSet<_> = paths.iter().filter(|p| p.active).map(|p| p.ip).collect();
                     replacements += last_group.difference(&current).count() as u64;
                     last_group = current;
-                    let mut status = format!("scanned={} active={} standby={} changes={} failure={}\n", scanned,last_group.len(),paths.iter().filter(|p| p.healthy && !p.active).count(),replacements,last_failure);
+                    let mut status = format!("scanned={} active={} standby={} changes={} last_scan_unix={last_scan_unix} failure={}\n", scanned,last_group.len(),paths.iter().filter(|p| p.healthy && !p.active).count(),replacements,last_failure);
                     for p in &mut paths {
                         let up = p.traffic.up.load(Relaxed);
                         let down = p.traffic.down.load(Relaxed);
                         let secs = p.last_sample.elapsed().as_secs_f64().max(0.001);
                         let up_rate = ((up - p.last_bytes.0) as f64 / secs) as u64;
                         let down_rate = ((down - p.last_bytes.1) as f64 / secs) as u64;
+                        p.peak_bps = p.peak_bps.saturating_mul(15).div_ceil(16).max(up_rate+down_rate);
                         p.last_bytes = (up,down);
                         p.last_sample = Instant::now();
                         use std::fmt::Write;
                         let _ = writeln!(status,"{} {} {} trace={}ms p95={}ms jitter={}ms flows={} up={}B down={}B up_Bps={up_rate} down_Bps={down_rate} handshake_ms={}",p.ip,if p.h2 {"H2"} else {"H3"},if !p.healthy {"degraded"} else if p.active {"active"} else {"standby"},p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),up,down,p.handshake_ms);
+                        let measured=p.transport.lock();
+                        if measured.latency.smoothed > 0 {
+                            let _ = writeln!(status,"  RTT smoothed={}ms min={}ms avg={}ms p95={}ms jitter={}ms",measured.latency.smoothed,measured.latency.min(),measured.latency.mean(),measured.latency.p95(),measured.latency.jitter);
+                        }
+                        if let Some((lost,sent))=measured.packets {
+                            let _=writeln!(status,"  QUIC packets declared lost={lost} sent={sent}");
+                        }
                         log::info!("NEOM path={} transport={} active={} trace_ms={} p95_ms={} jitter_ms={} flows={} up={} down={} scans={}",p.ip,if p.h2 {"h2"}else{"h3"},p.active,p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),p.traffic.up.load(Relaxed),p.traffic.down.load(Relaxed),scanned);
                     }
                     if let Some(key)=&cache {
@@ -195,8 +254,8 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
             Some(result) = checks.join_next(), if !checks.is_empty() => {
                 let (ip,measurement) = result.map_err(|_| AetherError::Other("NEOM health task ended".into()))?;
                 if let Some(p) = paths.iter_mut().find(|p| p.ip==ip) {
-                    p.healthy = measurement.is_ok();
-                    if let Ok(ms) = measurement { p.samples.observe(ms); }
+                    if let Ok(ms)=measurement { p.samples.observe(ms); p.healthy=true; p.health_failures=0; }
+                    else { p.health_failures=p.health_failures.saturating_add(1); p.healthy=p.health_failures<2; }
                 }
                 paths.retain(|p| p.healthy || p.traffic.flows.load(Relaxed)>0);
                 regroup(&mut paths);
@@ -204,7 +263,8 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
             Some(result) = probes.join_next(), if !probes.is_empty() => {
                 let (mut candidate,path) = result.map_err(|_| AetherError::Other("NEOM probe task ended".into()))?;
                 probing.remove(&candidate.ip);
-                if let Some(path) = path {
+                if let Ok(path) = path {
+                    consecutive_failures=0;
                     candidate.failures=0;
                     paths.push(path);
                     regroup(&mut paths);
@@ -214,7 +274,16 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                         } else { paths.pop(); }
                         regroup(&mut paths);
                     }
-                } else { last_failure=if candidate.h2 {"H2 setup or data-plane check"} else {"H3 setup or data-plane check"}; candidate.failures=candidate.failures.saturating_add(1); }
+                } else if let Err(reason)=path {
+                    last_failure=reason;
+                    candidate.failures=candidate.failures.saturating_add(1);
+                    consecutive_failures=consecutive_failures.saturating_add(1);
+                    if reason=="rate limited" {
+                        scan_after=Instant::now()+Duration::from_secs(60);
+                    } else if consecutive_failures>=8 {
+                        scan_after=Instant::now()+Duration::from_secs((consecutive_failures/4).min(30) as u64);
+                    }
+                }
                 candidate.due=Instant::now()+Duration::from_secs(5u64 << candidate.failures.min(6));
                 queue.push_back(candidate);
             }
@@ -222,7 +291,10 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
             accepted = listeners.socks.accept(), if flows.len()<256 && paths.iter().any(|p| p.active && !p.hop.exit.is_finished()) => {
                 let (socket,_) = accepted.map_err(|e| AetherError::Other(format!("NEOM listener: {e}")))?;
                 let Some(p) = paths.iter().filter(|p| p.active && !p.hop.exit.is_finished()).min_by_key(|p| (
-                    (1+p.traffic.flows.load(Relaxed) as u64)*p.samples.cost().max(1),
+                    (1+p.traffic.flows.load(Relaxed) as u64)*{
+                        let m=p.transport.lock();
+                        (if m.latency.smoothed>0 {m.latency.cost()} else {p.samples.cost()}).max(1) * (100+m.loss_penalty+u64::from(p.health_failures)*50)
+                    },
                     p.traffic.assignments.load(Relaxed))) else {continue};
                 p.traffic.flows.fetch_add(1,Relaxed);
                 p.traffic.assignments.fetch_add(1,Relaxed);

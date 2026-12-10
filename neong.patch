@@ -12,8 +12,8 @@ index 5bdca2e..6dea4ce 100644
          targetSdk = 37
 -        versionCode = 765
 -        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.5"
-+        versionCode = 772
-+        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.2.0-preview.1"
++        versionCode = 773
++        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.2.0-preview.2"
  
          val abiFilterList = providers.gradleProperty("ABI_FILTERS").orNull?.split(';')
          splits {
@@ -177,7 +177,7 @@ index 9d5ae99..a0cc765 100644
          val chainEnd = stoppedChainEnd
          val message = stoppedMessage(stoppedForEchKey, chainEnded = chainEnd != null)
          return if (chainEnd != null) context.getString(message, chainEnd) else context.getString(message)
-@@ -1691,15 +1701,65 @@ object AetherCoreManager {
+@@ -1691,15 +1701,68 @@ object AetherCoreManager {
          }
          if (session !== target) return
          reapStale(context, listenerAddressOf(arguments))
@@ -204,6 +204,7 @@ index 9d5ae99..a0cc765 100644
 +            try {
 +                process.inputStream.bufferedReader().forEachLine { line ->
 +                    if (line.contains("NEOM path=")) LogUtil.i(AppConfig.TAG, "NEOM path=" + line.substringAfter("NEOM path="))
++                    if (line.contains("NEOM discovery started")) target.discoveryStarted = android.os.SystemClock.elapsedRealtime()
 +                    if (NeongMasque.shouldAdvance(line)) failed.compareAndSet(0, NeongMasque.failureMessage(line))
 +                }
 +            } catch (e: IOException) {
@@ -216,13 +217,14 @@ index 9d5ae99..a0cc765 100644
 +    }
 +
 +    private fun monitorNeong(target: Session, process: Process, failed: AtomicInteger, exitKey: String, route: String) {
-+        val deadline = android.os.SystemClock.elapsedRealtime() + NeongMasque.ATTEMPT_MS
++        val registrationDeadline = android.os.SystemClock.elapsedRealtime() + 25_000L
 +        while (session === target && isAlive(process) && failed.get() == 0) {
 +            if (!target.wordSeen) {
 +                if (answersSocks(target.port) && failed.get() == 0 && isAlive(process)) {
 +                    target.wordSeen = true
 +                    LogUtil.i(AppConfig.TAG, "Neong MASQUE $route ready")
-+                } else if (android.os.SystemClock.elapsedRealtime() >= deadline) {
++                } else if (android.os.SystemClock.elapsedRealtime() >=
++                    (target.discoveryStarted?.plus(NeongMasque.ATTEMPT_MS) ?: registrationDeadline)) {
 +                    break
 +                }
 +            }
@@ -237,6 +239,7 @@ index 9d5ae99..a0cc765 100644
 +        LogUtil.w(AppConfig.TAG, "Neong MASQUE $route ended ($message)")
 +        if (isAlive(process)) endProcess(process, NeongMasque.STOP_MS)
 +        if (target.neongIndex + 1 < target.neongAttempts.size && !isAlive(process)) {
++            target.discoveryStarted = null
 +            target.neongIndex++
 +            lifecycle.execute { open(target, target.context, target.arguments, false, exitKey) }
 +            return
@@ -245,7 +248,7 @@ index 9d5ae99..a0cc765 100644
      }
  
      private fun forward(process: Process, source: String, onOutput: (String) -> Unit, output: Channel<String>) {
-@@ -1754,6 +1814,7 @@ object AetherCoreManager {
+@@ -1754,6 +1817,7 @@ object AetherCoreManager {
          // too, as soon as it sees no session. The core has written its last line by now.
          stoppedForEchKey = target.noEchKey
          stoppedChainEnd = target.chainEnd
@@ -253,7 +256,7 @@ index 9d5ae99..a0cc765 100644
          session = null
          return true
      }
-@@ -1766,10 +1827,13 @@ object AetherCoreManager {
+@@ -1766,10 +1830,14 @@ object AetherCoreManager {
          val port: Int,
          val arguments: List<String>,
          needsWord: Boolean,
@@ -263,6 +266,7 @@ index 9d5ae99..a0cc765 100644
      ) {
 -        var process: Process? = null
 +        @Volatile var process: Process? = null
++        @Volatile var discoveryStarted: Long? = null
 +        var neongIndex = 0
 +        @Volatile var neongFailure: String? = null
  
