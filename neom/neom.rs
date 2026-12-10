@@ -77,6 +77,20 @@ fn regroup(paths: &mut [Live]) {
 pub(crate) async fn run(identity: account::Identity, listeners: Listeners, family: &str) -> Result<()> {
     let first_v6 = matches!(scan_settings_from_env().1, prober::IpScan::V6);
     let mut queue = candidates(first_v6,masque_h2::enabled(),family != "v4",family != "v6");
+    let cache = std::env::args().find_map(|a| a.strip_prefix("--neom-cache=").map(str::to_owned))
+        .filter(|key| !key.is_empty() && key.len() <= 48 && key.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    if let (Some(key),Ok(contents)) = (&cache,std::fs::read_to_string("neom-recent")) {
+        let mut lines = contents.lines();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let saved = lines.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        if lines.next()==Some(key.as_str()) && now>=saved && now-saved<3600 {
+            for record in lines.take(8) {
+                if let Some(pos) = queue.iter().position(|c| record==format!("{} {}",c.ip,c.h2)) {
+                    let candidate = queue.remove(pos).unwrap(); queue.push_front(candidate);
+                }
+            }
+        }
+    }
     let identity = Arc::new(identity);
     let mut paths: Vec<Live> = Vec::new();
     let mut checks = JoinSet::new();
@@ -87,6 +101,10 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut scanned = 0u64;
     let mut last_stats = Instant::now();
+    let mut last_probe = Instant::now();
+    let mut last_failure = "none";
+    let mut replacements = 0u64;
+    let mut last_group = HashSet::new();
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -101,7 +119,7 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                     }
                 }
                 // Keep at most six active sessions, two spares and two handshakes.
-                if probes.len() < 2 && (paths.len() < 8 || last_stats.elapsed() >= Duration::from_secs(15)) {
+                if probes.len() < 2 && (paths.len() < 8 || last_probe.elapsed() >= Duration::from_secs(30)) {
                     let pos = queue.iter().position(|c| c.due <= Instant::now() && !probing.contains(&c.ip) && !paths.iter().any(|p| p.ip==c.ip));
                     if let Some(pos) = pos {
                         let c = queue.remove(pos).unwrap();
@@ -112,11 +130,31 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                             (c,result.ok().and_then(Result::ok))
                         });
                         scanned += 1;
+                        last_probe = Instant::now();
                     }
                 }
                 if last_stats.elapsed() >= Duration::from_secs(15) {
+                    let current: HashSet<_> = paths.iter().filter(|p| p.active).map(|p| p.ip).collect();
+                    replacements += last_group.difference(&current).count() as u64;
+                    last_group = current;
+                    let mut status = format!("scanned={} active={} standby={} changes={} failure={}\n", scanned,last_group.len(),paths.iter().filter(|p| p.healthy && !p.active).count(),replacements,last_failure);
                     for p in &paths {
+                        let up = p.traffic.up.load(Relaxed);
+                        let down = p.traffic.down.load(Relaxed);
+                        use std::fmt::Write;
+                        let _ = writeln!(status,"{} {} {} trace={}ms p95={}ms jitter={}ms flows={} up={}B down={}B",p.ip,if p.h2 {"H2"} else {"H3"},if !p.healthy {"degraded"} else if p.active {"active"} else {"standby"},p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),up,down);
                         log::info!("NEOM path={} transport={} active={} trace_ms={} p95_ms={} jitter_ms={} flows={} up={} down={} scans={}",p.ip,if p.h2 {"h2"}else{"h3"},p.active,p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),p.traffic.up.load(Relaxed),p.traffic.down.load(Relaxed),scanned);
+                    }
+                    if let Some(key)=&cache {
+                        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                        let mut recent=format!("{now}\n{key}\n");
+                        for p in paths.iter().filter(|p| p.active) {
+                            recent.push_str(&format!("{} {}\n",p.ip,p.h2));
+                        }
+                        if std::fs::write("neom-recent.tmp",recent).is_ok() { let _=std::fs::rename("neom-recent.tmp","neom-recent"); }
+                    }
+                    if std::fs::write("neom-status.tmp",status).is_ok() {
+                        let _ = std::fs::rename("neom-status.tmp","neom-status.txt");
                     }
                     last_stats=Instant::now();
                 }
@@ -143,7 +181,7 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                         } else { paths.pop(); }
                         regroup(&mut paths);
                     }
-                } else { candidate.failures=candidate.failures.saturating_add(1); }
+                } else { last_failure=if candidate.h2 {"H2 setup or data-plane check"} else {"H3 setup or data-plane check"}; candidate.failures=candidate.failures.saturating_add(1); }
                 candidate.due=Instant::now()+Duration::from_secs(5u64 << candidate.failures.min(6));
                 queue.push_back(candidate);
             }

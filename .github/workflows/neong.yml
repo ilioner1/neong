@@ -4,6 +4,11 @@ on:
   push:
     branches: [main, neom-development]
   workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish the tested ARM64 candidate using the configured signing key
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +17,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    concurrency:
+      group: neong-build-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -31,6 +39,8 @@ jobs:
           git -C mobile checkout --detach FETCH_HEAD
           git -C mobile apply --check "$GITHUB_WORKSPACE/neong.patch"
           git -C mobile apply "$GITHUB_WORKSPACE/neong.patch"
+          git -C mobile apply "$GITHUB_WORKSPACE/neom/log-screen.patch"
+          cp neom/NeomReport.kt mobile/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/
           bash "$GITHUB_WORKSPACE/prepare-branding.sh" mobile "$GITHUB_WORKSPACE/neong-logo.webp"
           lib="$PWD/mobile/V2rayNG/app/libs"
           mkdir -p "$lib/arm64-v8a"
@@ -61,6 +71,29 @@ jobs:
           apk=$(find app/build/outputs/apk/playstore/debug -name '*arm64-v8a.apk' -print -quit)
           test -n "$apk"
           cp "$apk" "$GITHUB_WORKSPACE/neong-arm64-v8a.apk"
+      - name: Assemble and sign the release variant for publication
+        if: inputs.publish_preview && github.ref == 'refs/heads/main'
+        env:
+          KEYSTORE: ${{ secrets.NEONG_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.NEONG_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.NEONG_KEY_PASSWORD }}
+          SIGNING_ALIAS: ${{ vars.NEONG_SIGNING_ALIAS }}
+          EXPECTED_CERT: ${{ vars.NEONG_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE:?}" "${KS_PASS:?}" "${KEY_PASS:?}" "${SIGNING_ALIAS:?}" "${EXPECTED_CERT:?}"
+          (cd mobile/V2rayNG && ./gradlew :app:assemblePlaystoreRelease -PABI_FILTERS=arm64-v8a)
+          mapfile -t candidates < <(find mobile/V2rayNG/app/build/outputs/apk/playstore/release -name '*.apk')
+          test "${#candidates[@]}" -eq 1
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/zipalign" -P 16 -f 4 "${candidates[0]}" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$SIGNING_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out neong-arm64-v8a.apk "$RUNNER_TEMP/aligned.apk"
+          cert=$("$tools/apksigner" verify --print-certs neong-arm64-v8a.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          test "$cert" = "$EXPECTED_CERT"
       - name: Verify APK signature and packaged libraries
         run: |
           "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify neong-arm64-v8a.apk
@@ -90,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish_preview
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -104,7 +137,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          gh release create neong-v0.1.6 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --prerelease --title "neong v0.1.6 ARM64 Preview" \
-            --notes "Android ARM64 preview. Ping taps during startup are ignored. H2 first with H3 fallback and fresh gateway selection. Six-second connection error banner with last path and reason. Signed with the runner's debug key. Source and build instructions are in the repository." \
+          gh release create neong-v0.2.0-preview.1 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "neong v0.2.0 ARM64 Preview 1" \
+            --notes "Experimental per-connection MASQUE routing. See the release handoff for the test matrix." \
             neong-arm64-v8a.apk SHA256SUMS

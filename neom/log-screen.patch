@@ -1,0 +1,9 @@
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/LogcatActivity.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/LogcatActivity.kt
+@@ -135,5 +135,6 @@
+                 },
+                 searchPlaceholder = stringResource(R.string.menu_item_search),
+                 actions = {
++                    NeomReportButton()
+                     if (!showSearch) {
+                         IconButton(onClick = { showSearch = true }) {

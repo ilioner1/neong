@@ -12,8 +12,8 @@ index 5bdca2e..6dea4ce 100644
          targetSdk = 37
 -        versionCode = 765
 -        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.5"
-+        versionCode = 771
-+        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.1.6"
++        versionCode = 772
++        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.2.0-preview.1"
  
          val abiFilterList = providers.gradleProperty("ABI_FILTERS").orNull?.split(';')
          splits {
@@ -203,7 +203,7 @@ index 9d5ae99..a0cc765 100644
 +        thread(name = "neong-masque-output", isDaemon = true) {
 +            try {
 +                process.inputStream.bufferedReader().forEachLine { line ->
-+                    if (line.contains("NEOM path=")) relay(line.substringAfter("NEOM path=").let { "NEOM path=$it" }, "aether")
++                    if (line.contains("NEOM path=")) LogUtil.i(AppConfig.TAG, "NEOM path=" + line.substringAfter("NEOM path="))
 +                    if (NeongMasque.shouldAdvance(line)) failed.compareAndSet(0, NeongMasque.failureMessage(line))
 +                }
 +            } catch (e: IOException) {
@@ -351,7 +351,7 @@ new file mode 100644
 index 0000000..08bc413
 --- /dev/null
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,57 @@
 +package com.v2ray.ang.core
 +
 +import android.content.Context
@@ -377,7 +377,10 @@ index 0000000..08bc413
 +            manager.getLinkProperties(active)?.routes?.filter { it.isDefaultRoute }
 +        } else null
 +        val hasIpv6 = routes?.takeIf { it.isNotEmpty() }?.any { it.destination.address is Inet6Address }
-+        return commands(hasIpv6, arguments)
++        val network = active?.takeIf { caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true }
++        val boot = android.provider.Settings.Global.getInt(context.contentResolver, "boot_count", -1)
++        val cache = if (network != null && boot >= 0) listOf("--neom-cache=$boot-${network.networkHandle}") else emptyList()
++        return commands(hasIpv6, arguments).map { it + cache }
 +    }
 +
 +    internal fun commands(hasIpv6: Boolean?, arguments: List<String>): List<List<String>> =
