@@ -1,0 +1,32 @@
+name: Publish verified NEOM device-test build
+on:
+  push:
+    branches: [neom-development]
+    paths: [.github/workflows/device-test-preview.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the tested artifact without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REV: 850c16dd009679ee2f1bfb9b64289c703a0bbb59
+          RUN_ID: 48535107424
+          ARTIFACT: 16401905365
+          TAG: neong-v0.2.0-device-test.1
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.head_sha + ":" + .conclusion')" = "$REV:success"
+          gh api "repos/$REPO/actions/artifacts/$ARTIFACT/zip" > bundle.zip
+          echo 'e304e6f8b415a94d64856b51ca6511641301eef86b54b5e465714f4445d0ffc7  bundle.zip' | sha256sum -c -
+          unzip -j bundle.zip neong-arm64-v8a.apk SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then exit 0; fi
+          gh release create "$TAG" --repo "$REPO" --target "$REV" --prerelease \
+            --title "NEOM ARM64 device-test build 1" \
+            --notes "Experimental debug-signed APK from verified Actions run $RUN_ID. Install on a test device. It may require a separate install from v0.1.6 because the debug signing certificate differs. Device installation, exit IP, simultaneous-session throughput and carrier handover have not yet been field-verified. The stable signing workflow is separate. See NEOM-HANDOFF.md at the tagged commit." \
+            neong-arm64-v8a.apk SHA256SUMS
