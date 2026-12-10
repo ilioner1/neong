@@ -1,5 +1,5 @@
 diff --git a/V2rayNG/app/build.gradle.kts b/V2rayNG/app/build.gradle.kts
-index 5bdca2e..c778f43 100644
+index 5bdca2e..6dea4ce 100644
 --- a/V2rayNG/app/build.gradle.kts
 +++ b/V2rayNG/app/build.gradle.kts
 @@ -20,11 +20,11 @@ android {
@@ -12,8 +12,8 @@ index 5bdca2e..c778f43 100644
          targetSdk = 37
 -        versionCode = 765
 -        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.5"
-+        versionCode = 770
-+        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.1.5"
++        versionCode = 771
++        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.1.6"
  
          val abiFilterList = providers.gradleProperty("ABI_FILTERS").orNull?.split(';')
          splits {
@@ -120,15 +120,23 @@ index 78f3e49..d4d59c4 100644
      /**
       * The loopback port the app dials: Psiphon's or Tor's listener when one of them runs inside the
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
-index 9d5ae99..b365778 100644
+index 9d5ae99..a0cc765 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
-@@ -326,8 +326,14 @@ object AetherCoreManager {
+@@ -58,6 +58,7 @@ import java.util.concurrent.FutureTask
+ import java.util.concurrent.TimeUnit
+ import java.util.concurrent.TimeoutException
+ import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicInteger
+ import java.util.concurrent.atomic.AtomicReference
+ import kotlin.concurrent.thread
+ 
+@@ -326,8 +327,14 @@ object AetherCoreManager {
      @Volatile
      private var stoppedChainEnd: String? = null
  
 +    @Volatile
-+    private var stoppedNeong = false
++    private var stoppedNeong: String? = null
 +
      val isRunning: Boolean get() = session != null
  
@@ -138,7 +146,7 @@ index 9d5ae99..b365778 100644
      fun isSupported(context: Context): Boolean = binary(context).canExecute()
  
      /** Whether this build ships the Psiphon client; without it a profile with Psiphon cannot connect. */
-@@ -1005,18 +1011,20 @@ object AetherCoreManager {
+@@ -1005,18 +1012,20 @@ object AetherCoreManager {
          val appContext = context.applicationContext
          var logLevel = coreLogLevel(MmkvManager.decodeSettingsString(AppConfig.PREF_LOGLEVEL))
          // The ready word is an info line; a quieter setting must not leave a Psiphon session waiting for it.
@@ -157,19 +165,19 @@ index 9d5ae99..b365778 100644
          session = next
          stoppedForEchKey = false
          stoppedChainEnd = null
-+        stoppedNeong = false
++        stoppedNeong = null
          lifecycle.execute { open(next, appContext, arguments, afterProbes, core.exit.key) }
      }
  
-@@ -1061,6 +1069,7 @@ object AetherCoreManager {
+@@ -1061,6 +1070,7 @@ object AetherCoreManager {
  
      /** What to tell the user of the session core that ended on its own last, or was ended for it, in the words it ended with. */
      fun stoppedMessage(context: Context): String {
-+        if (stoppedNeong) return context.getString(R.string.neong_masque_unavailable)
++        stoppedNeong?.let { return it }
          val chainEnd = stoppedChainEnd
          val message = stoppedMessage(stoppedForEchKey, chainEnded = chainEnd != null)
          return if (chainEnd != null) context.getString(message, chainEnd) else context.getString(message)
-@@ -1691,15 +1700,65 @@ object AetherCoreManager {
+@@ -1691,15 +1701,65 @@ object AetherCoreManager {
          }
          if (session !== target) return
          reapStale(context, listenerAddressOf(arguments))
@@ -178,6 +186,7 @@ index 9d5ae99..b365778 100644
 -            startProcess(context, arguments, markSession = true, exitKey = exitKey)
 +            startProcess(context, attempt, markSession = true, exitKey = exitKey)
          } catch (e: IOException) {
++            if (target.neongAttempts.isNotEmpty()) target.neongFailure = context.getString(R.string.neong_core_failed)
              LogUtil.e(AppConfig.TAG, "AetherCore: failed to launch the core", e)
              if (release(target)) target.onExit()
              return
@@ -190,12 +199,12 @@ index 9d5ae99..b365778 100644
 +        }
 +        val route = attempt[attempt.indexOf("--ip") + 1] + "/" + attempt.first { it == "--h2" || it == "--h3" }.removePrefix("--")
 +        LogUtil.i(AppConfig.TAG, "Neong MASQUE $route starting")
-+        val failed = AtomicBoolean()
++        val failed = AtomicInteger(0)
 +        thread(name = "neong-masque-output", isDaemon = true) {
 +            try {
 +                process.inputStream.bufferedReader().forEachLine { line ->
 +                    relay(line, "aether")
-+                    if (NeongMasque.shouldAdvance(line)) failed.set(true)
++                    if (NeongMasque.shouldAdvance(line)) failed.compareAndSet(0, NeongMasque.failureMessage(line))
 +                }
 +            } catch (e: IOException) {
 +                LogUtil.d(AppConfig.TAG, "Neong MASQUE output closed")
@@ -206,11 +215,11 @@ index 9d5ae99..b365778 100644
 +        }
 +    }
 +
-+    private fun monitorNeong(target: Session, process: Process, failed: AtomicBoolean, exitKey: String, route: String) {
++    private fun monitorNeong(target: Session, process: Process, failed: AtomicInteger, exitKey: String, route: String) {
 +        val deadline = android.os.SystemClock.elapsedRealtime() + NeongMasque.ATTEMPT_MS
-+        while (session === target && isAlive(process) && !failed.get()) {
++        while (session === target && isAlive(process) && failed.get() == 0) {
 +            if (!target.wordSeen) {
-+                if (answersSocks(target.port) && !failed.get() && isAlive(process)) {
++                if (answersSocks(target.port) && failed.get() == 0 && isAlive(process)) {
 +                    target.wordSeen = true
 +                    LogUtil.i(AppConfig.TAG, "Neong MASQUE $route ready")
 +                } else if (android.os.SystemClock.elapsedRealtime() >= deadline) {
@@ -221,12 +230,11 @@ index 9d5ae99..b365778 100644
 +        }
 +        if (session !== target) return
 +        target.wordSeen = false
-+        val reason = when {
-+            failed.get() -> "gateway failure"
-+            !isAlive(process) -> "core exited"
-+            else -> "startup timeout"
-+        }
-+        LogUtil.w(AppConfig.TAG, "Neong MASQUE $route ended ($reason)")
++        val reason = failed.get().takeIf { it != 0 }
++            ?: if (isAlive(process)) R.string.neong_timeout else R.string.neong_core_failed
++        val message = target.context.getString(reason)
++        target.neongFailure = "MASQUE · " + route.replace("v", "IPv").replace("/h", "/H") + " — " + message
++        LogUtil.w(AppConfig.TAG, "Neong MASQUE $route ended ($message)")
 +        if (isAlive(process)) endProcess(process, NeongMasque.STOP_MS)
 +        if (target.neongIndex + 1 < target.neongAttempts.size && !isAlive(process)) {
 +            target.neongIndex++
@@ -237,15 +245,15 @@ index 9d5ae99..b365778 100644
      }
  
      private fun forward(process: Process, source: String, onOutput: (String) -> Unit, output: Channel<String>) {
-@@ -1754,6 +1813,7 @@ object AetherCoreManager {
+@@ -1754,6 +1814,7 @@ object AetherCoreManager {
          // too, as soon as it sees no session. The core has written its last line by now.
          stoppedForEchKey = target.noEchKey
          stoppedChainEnd = target.chainEnd
-+        stoppedNeong = target.neongAttempts.isNotEmpty()
++        stoppedNeong = target.neongFailure
          session = null
          return true
      }
-@@ -1766,10 +1826,12 @@ object AetherCoreManager {
+@@ -1766,10 +1827,13 @@ object AetherCoreManager {
          val port: Int,
          val arguments: List<String>,
          needsWord: Boolean,
@@ -256,6 +264,7 @@ index 9d5ae99..b365778 100644
 -        var process: Process? = null
 +        @Volatile var process: Process? = null
 +        var neongIndex = 0
++        @Volatile var neongFailure: String? = null
  
          @Volatile
          var wordSeen: Boolean = !needsWord
@@ -339,15 +348,16 @@ index 6d857b9..cc380da 100644
          }
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
 new file mode 100644
-index 0000000..cac1c8e
+index 0000000..08bc413
 --- /dev/null
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,54 @@
 +package com.v2ray.ang.core
 +
 +import android.content.Context
 +import android.net.ConnectivityManager
 +import android.net.NetworkCapabilities
++import com.v2ray.ang.R
 +import java.net.Inet6Address
 +
 +/** Automatic MASQUE options for an imported Neong proxy profile. */
@@ -383,6 +393,13 @@ index 0000000..cac1c8e
 +            null -> listOf("v4", "v6")
 +        }
 +        return listOf("--h2", "--h3").flatMap { transport -> families.map { it to transport } }
++    }
++
++    fun failureMessage(line: String): Int = when {
++        line.contains("no usable MASQUE gateway found") -> R.string.neong_no_gateway
++        line.contains("timed out", ignoreCase = true) || line.contains("timeout", ignoreCase = true) -> R.string.neong_timeout
++        line.contains("connect-ip status", ignoreCase = true) -> R.string.neong_refused
++        else -> R.string.neong_tunnel_ended
 +    }
 +
 +    fun shouldAdvance(line: String): Boolean =
@@ -437,10 +454,55 @@ index 97d3840..aa499ce 100644
              AppConfig.TAG,
              "Found new version: $latestVersion (current: ${BuildConfig.VERSION_NAME})"
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt
-index 5bf2467..ba70fdb 100644
+index 5bf2467..a562d6d 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt
-@@ -169,18 +169,10 @@ open class MainActivity : HelperBaseComponentActivity() {
+@@ -9,7 +9,22 @@ import android.view.KeyEvent
+ import androidx.activity.compose.BackHandler
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.activity.viewModels
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.navigationBarsPadding
++import androidx.compose.foundation.layout.padding
++import androidx.compose.material3.Snackbar
++import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.semantics.LiveRegionMode
++import androidx.compose.ui.semantics.liveRegion
++import androidx.compose.ui.semantics.semantics
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.v2ray.ang.AppConfig
+ import com.v2ray.ang.R
+ import com.v2ray.ang.core.LauncherManager
+@@ -141,7 +156,20 @@ open class MainActivity : HelperBaseComponentActivity() {
+     override fun ScreenContent() {
+         if (forwardingToTv) return
+         BackHandler { moveTaskToBack(false) }
+-        MainContent(mainViewModel, ::handleMainAction, ::navigateTo)
++        val connectionError by mainViewModel.connectionError.collectAsStateWithLifecycle()
++        Box(Modifier.fillMaxSize()) {
++            MainContent(mainViewModel, ::handleMainAction, ::navigateTo)
++            connectionError?.let { message ->
++                Snackbar(
++                    modifier = Modifier.align(Alignment.BottomCenter)
++                        .navigationBarsPadding()
++                        .padding(start = 16.dp, end = 16.dp, bottom = 96.dp)
++                        .semantics { liveRegion = LiveRegionMode.Polite },
++                    containerColor = Color(0xFFB3261E),
++                    contentColor = Color.White,
++                ) { Text(message) }
++            }
++        }
+     }
+ 
+     @Composable
+@@ -169,18 +197,10 @@ open class MainActivity : HelperBaseComponentActivity() {
  
              is MainAction.SelectServer -> setSelectServer(action.guid)
              is MainAction.EditServer -> editServer(action.guid, action.profile)
@@ -459,7 +521,7 @@ index 5bf2467..ba70fdb 100644
      private fun navigateTo(destination: MainDestination) {
          val intent = when (destination) {
              MainDestination.Subscriptions -> Intent(this, SubSettingActivity::class.java)
-@@ -192,10 +184,6 @@ open class MainActivity : HelperBaseComponentActivity() {
+@@ -192,10 +212,6 @@ open class MainActivity : HelperBaseComponentActivity() {
              MainDestination.CheckUpdate -> Intent(this, CheckUpdateActivity::class.java)
              MainDestination.BackupRestore -> Intent(this, BackupActivity::class.java)
              MainDestination.About -> Intent(this, AboutActivity::class.java)
@@ -470,6 +532,14 @@ index 5bf2467..ba70fdb 100644
          }
          settingsActivityLauncher.launch(intent)
      }
+@@ -212,6 +228,7 @@ open class MainActivity : HelperBaseComponentActivity() {
+     }
+ 
+     private fun requestServiceStart() {
++        mainViewModel.clearConnectionError()
+         if (!SettingsManager.isVpnMode()) {
+             startV2Ray()
+             return
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainContract.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainContract.kt
 index ebc0a9e..1b479e4 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainContract.kt
@@ -761,10 +831,46 @@ index 9ff04c0..d1f8ce9 100644
  
                  val uri = FileProvider.getUriForFile(
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
-index 87aa4e8..1bc072c 100644
+index 87aa4e8..79335ab 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
-@@ -215,7 +215,8 @@ class MainViewModel(
+@@ -185,6 +185,24 @@ class MainViewModel(
+         setupGroupTab()
+     }
+ 
++    private val _connectionError = MutableStateFlow<String?>(null)
++    val connectionError = _connectionError.asStateFlow()
++    private var errorTimer: Job? = null
++
++    fun clearConnectionError() {
++        errorTimer?.cancel()
++        _connectionError.value = null
++    }
++
++    private fun showConnectionError(message: String) {
++        errorTimer?.cancel()
++        _connectionError.value = message
++        errorTimer = viewModelScope.launch {
++            delay(6_000L)
++            _connectionError.value = null
++        }
++    }
++
+     private fun collectServiceEvents() {
+         viewModelScope.launch {
+             dataSource.mainServiceEvent.collect { event ->
+@@ -205,17 +223,14 @@ class MainViewModel(
+             is MainServiceEvent.StateStartFailure -> {
+                 // The daemon attaches a reason only when it is a localized resource string, e.g.
+                 // the Aether core stopping or missing on this ABI; the generic text is the fallback.
+-                if (!event.message.isNullOrBlank()) {
+-                    toastError(event.message)
+-                } else {
+-                    toastError(R.string.toast_services_failure)
+-                }
++                showConnectionError(event.message?.takeIf { it.isNotBlank() } ?: getString(R.string.toast_services_failure))
+                 updateRunningState(false)
+             }
  
              is MainServiceEvent.StateConnecting -> {
                  if (uiState.value.isRunning) {
@@ -774,7 +880,7 @@ index 87aa4e8..1bc072c 100644
                  }
              }
  
-@@ -402,9 +403,7 @@ class MainViewModel(
+@@ -402,9 +417,7 @@ class MainViewModel(
              is MainAction.ImportManually,
              MainAction.RestartService,
              MainAction.LocateSelectedServer,
@@ -785,7 +891,7 @@ index 87aa4e8..1bc072c 100644
                  // Handled by Activity via its onAction lambda
              }
          }
-@@ -1015,7 +1014,8 @@ class MainViewModel(
+@@ -1015,7 +1028,8 @@ class MainViewModel(
          _uiState.update {
              it.copy(
                  isTesting = testRequests.isTesting,
@@ -795,7 +901,7 @@ index 87aa4e8..1bc072c 100644
                  else if (it.isRunning) MainStatus.Connected else MainStatus.Disconnected
              )
          }
-@@ -1078,7 +1078,8 @@ class MainViewModel(
+@@ -1078,7 +1092,8 @@ class MainViewModel(
      }
  
      fun testCurrentServerRealPing() {
@@ -805,6 +911,14 @@ index 87aa4e8..1bc072c 100644
          val requestId = testRequests.beginCurrent()
          _uiState.update { it.copy(isTesting = true, status = MainStatus.Testing) }
          testCurrentServerRealPingService(requestId)
+@@ -1117,6 +1132,7 @@ class MainViewModel(
+ 
+     // ---------- Running state ----------
+     private fun updateRunningState(running: Boolean, clearTestingText: Boolean = true) {
++        if (running) clearConnectionError()
+         if (!running || clearTestingText) testRequests.invalidateCurrent()
+         _uiState.update { state ->
+             state.copy(
 diff --git a/V2rayNG/app/src/main/res/drawable/ic_stat_direct.xml b/V2rayNG/app/src/main/res/drawable/ic_stat_direct.xml
 new file mode 100644
 index 0000000..38164dc
@@ -896,7 +1010,7 @@ index 6e8a9f3..541923b 100644
 +    </foreground>
 +</adaptive-icon>
 diff --git a/V2rayNG/app/src/main/res/values-ar/strings.xml b/V2rayNG/app/src/main/res/values-ar/strings.xml
-index 464a180..332dbf8 100644
+index 464a180..370364e 100644
 --- a/V2rayNG/app/src/main/res/values-ar/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-ar/strings.xml
 @@ -1,6 +1,6 @@
@@ -933,8 +1047,18 @@ index 464a180..332dbf8 100644
      <string name="acc_clear_log">مسح السجل</string>
      <string name="acc_add_rule">إضافة قاعدة توجيه</string>
      <string name="acc_start">بدء الخدمة</string>
+@@ -839,4 +836,9 @@
+     <string name="action_more">المزيد</string>
+     <string name="action_clear">مسح</string>
+     <string name="connection_connected_tv">متصل</string>
++    <string name="neong_no_gateway">لم يتم العثور على بوابة متاحة</string>
++    <string name="neong_timeout">انتهت مهلة الاتصال</string>
++    <string name="neong_refused">رفضت البوابة طلب CONNECT-IP</string>
++    <string name="neong_tunnel_ended">أُغلق النفق</string>
++    <string name="neong_core_failed">تعذر تشغيل نواة الاتصال أو توقفت</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-az/strings.xml b/V2rayNG/app/src/main/res/values-az/strings.xml
-index 1d4a29b..6cfa93e 100644
+index 1d4a29b..b2e63ba 100644
 --- a/V2rayNG/app/src/main/res/values-az/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-az/strings.xml
 @@ -1,6 +1,6 @@
@@ -971,8 +1095,18 @@ index 1d4a29b..6cfa93e 100644
      <string name="acc_clear_log">Jurnalı təmizlə</string>
      <string name="acc_add_rule">Marşrutlaşdırma qaydası əlavə et</string>
      <string name="acc_start">Xidməti başlat</string>
+@@ -833,4 +830,9 @@
+     <string name="action_more">Daha çox</string>
+     <string name="action_clear">Təmizlə</string>
+     <string name="connection_connected_tv">Qoşuldu</string>
++    <string name="neong_no_gateway">İşlək şlüz tapılmadı</string>
++    <string name="neong_timeout">Bağlantı vaxtı bitdi</string>
++    <string name="neong_refused">Şlüz CONNECT-IP sorğusunu rədd etdi</string>
++    <string name="neong_tunnel_ended">Tunel bağlandı</string>
++    <string name="neong_core_failed">Bağlantı nüvəsi işə düşmədi və ya dayandı</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-bn/strings.xml b/V2rayNG/app/src/main/res/values-bn/strings.xml
-index ef25aed..0c41c64 100644
+index ef25aed..17af6ba 100644
 --- a/V2rayNG/app/src/main/res/values-bn/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-bn/strings.xml
 @@ -1,6 +1,6 @@
@@ -1009,8 +1143,18 @@ index ef25aed..0c41c64 100644
      <string name="acc_clear_log">লগ মুছুন</string>
      <string name="acc_add_rule">রাউটিং নিয়ম যোগ করুন</string>
      <string name="acc_start">সার্ভিস শুরু করুন</string>
+@@ -831,4 +828,9 @@
+     <string name="action_more">আরও</string>
+     <string name="action_clear">সাফ করুন</string>
+     <string name="connection_connected_tv">সংযুক্ত</string>
++    <string name="neong_no_gateway">কার্যকর গেটওয়ে পাওয়া যায়নি</string>
++    <string name="neong_timeout">সংযোগের সময়সীমা শেষ হয়েছে</string>
++    <string name="neong_refused">গেটওয়ে CONNECT-IP অনুরোধ প্রত্যাখ্যান করেছে</string>
++    <string name="neong_tunnel_ended">টানেল বন্ধ হয়েছে</string>
++    <string name="neong_core_failed">সংযোগ কোর চালু হয়নি বা বন্ধ হয়েছে</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-bqi-rIR/strings.xml b/V2rayNG/app/src/main/res/values-bqi-rIR/strings.xml
-index 07fc34a..0fbc09e 100644
+index 07fc34a..39dcadb 100644
 --- a/V2rayNG/app/src/main/res/values-bqi-rIR/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-bqi-rIR/strings.xml
 @@ -1,6 +1,6 @@
@@ -1047,8 +1191,18 @@ index 07fc34a..0fbc09e 100644
      <string name="acc_clear_log">روفتن گوزارش</string>
      <string name="acc_add_rule">ٱووردن قانووݩ</string>
      <string name="acc_start">ره وستن سرویس</string>
+@@ -831,4 +828,9 @@
+     <string name="action_more">قلوه</string>
+     <string name="action_clear">روفتن</string>
+     <string name="connection_connected_tv">منپیز هڌ</string>
++    <string name="neong_no_gateway">دروازهٔ قابل استفاده پیدا نَبو</string>
++    <string name="neong_timeout">مهلت اتصال تموم وابید</string>
++    <string name="neong_refused">دروازه درخواست CONNECT-IP نپذیرفت</string>
++    <string name="neong_tunnel_ended">تونل بسته وابید</string>
++    <string name="neong_core_failed">هستهٔ اتصال اجرا نَبو یا وایساد</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-fa/strings.xml b/V2rayNG/app/src/main/res/values-fa/strings.xml
-index 8d1d71d..e8a42f1 100644
+index 8d1d71d..139b8c2 100644
 --- a/V2rayNG/app/src/main/res/values-fa/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-fa/strings.xml
 @@ -1,6 +1,6 @@
@@ -1085,8 +1239,18 @@ index 8d1d71d..e8a42f1 100644
      <string name="acc_clear_log">پاک کردن گزارش</string>
      <string name="acc_add_rule">افزودن قانون مسیریابی</string>
      <string name="acc_start">شروع سرویس</string>
+@@ -831,4 +828,9 @@
+     <string name="action_more">بیشتر</string>
+     <string name="action_clear">پاک کردن</string>
+     <string name="connection_connected_tv">متصل است</string>
++    <string name="neong_no_gateway">دروازهٔ قابل استفاده پیدا نشد</string>
++    <string name="neong_timeout">مهلت اتصال تمام شد</string>
++    <string name="neong_refused">دروازه درخواست CONNECT-IP را نپذیرفت</string>
++    <string name="neong_tunnel_ended">تونل بسته شد</string>
++    <string name="neong_core_failed">هستهٔ اتصال اجرا نشد یا متوقف شد</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-pt-rBR/strings.xml b/V2rayNG/app/src/main/res/values-pt-rBR/strings.xml
-index 01a8257..cba73f5 100644
+index 01a8257..ed7701c 100644
 --- a/V2rayNG/app/src/main/res/values-pt-rBR/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-pt-rBR/strings.xml
 @@ -1,6 +1,6 @@
@@ -1123,8 +1287,18 @@ index 01a8257..cba73f5 100644
      <string name="acc_clear_log">Limpar log</string>
      <string name="acc_add_rule">Adicionar regra de roteamento</string>
      <string name="acc_start">Iniciar serviço</string>
+@@ -830,4 +827,9 @@
+     <string name="action_back">Voltar</string>
+     <string name="action_more">Mais</string>
+     <string name="action_clear">Limpar</string>
++    <string name="neong_no_gateway">Nenhum gateway disponível</string>
++    <string name="neong_timeout">Tempo de conexão esgotado</string>
++    <string name="neong_refused">O gateway recusou CONNECT-IP</string>
++    <string name="neong_tunnel_ended">Túnel fechado</string>
++    <string name="neong_core_failed">O núcleo de conexão não iniciou ou parou</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-ru/strings.xml b/V2rayNG/app/src/main/res/values-ru/strings.xml
-index fc91112..5a4e5b1 100644
+index fc91112..bb5f134 100644
 --- a/V2rayNG/app/src/main/res/values-ru/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-ru/strings.xml
 @@ -1,8 +1,8 @@
@@ -1165,8 +1339,18 @@ index fc91112..5a4e5b1 100644
      <string name="acc_clear_log">Очистить журнал</string>
      <string name="acc_add_rule">Добавить правило маршрутизации</string>
      <string name="acc_start">Запустить службу</string>
+@@ -835,4 +832,9 @@
+     <string name="action_more">Ещё</string>
+     <string name="action_clear">Очистить</string>
+     <string name="connection_connected_tv">Соединено</string>
++    <string name="neong_no_gateway">Доступный шлюз не найден</string>
++    <string name="neong_timeout">Время ожидания подключения истекло</string>
++    <string name="neong_refused">Шлюз отклонил запрос CONNECT-IP</string>
++    <string name="neong_tunnel_ended">Туннель закрыт</string>
++    <string name="neong_core_failed">Ядро подключения не запустилось или остановилось</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-vi/strings.xml b/V2rayNG/app/src/main/res/values-vi/strings.xml
-index df36ad1..7175513 100644
+index df36ad1..ef7be60 100644
 --- a/V2rayNG/app/src/main/res/values-vi/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-vi/strings.xml
 @@ -1,9 +1,9 @@
@@ -1236,8 +1420,18 @@ index df36ad1..7175513 100644
      <string name="acc_clear_log">Xóa nhật ký</string>
      <string name="acc_add_rule">Thêm quy tắc định tuyến</string>
      <string name="acc_start">Khởi động dịch vụ</string>
+@@ -829,4 +826,9 @@
+     <string name="action_more">Thêm</string>
+     <string name="action_clear">Xoá</string>
+     <string name="connection_connected_tv">Đã kết nối</string>
++    <string name="neong_no_gateway">Không tìm thấy cổng kết nối khả dụng</string>
++    <string name="neong_timeout">Hết thời gian kết nối</string>
++    <string name="neong_refused">Cổng kết nối từ chối CONNECT-IP</string>
++    <string name="neong_tunnel_ended">Đường hầm đã đóng</string>
++    <string name="neong_core_failed">Lõi kết nối không khởi động được hoặc đã dừng</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-zh-rCN/strings.xml b/V2rayNG/app/src/main/res/values-zh-rCN/strings.xml
-index 77618ad..b8d2336 100644
+index 77618ad..55680a4 100644
 --- a/V2rayNG/app/src/main/res/values-zh-rCN/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-zh-rCN/strings.xml
 @@ -1,6 +1,6 @@
@@ -1274,8 +1468,18 @@ index 77618ad..b8d2336 100644
      <string name="acc_clear_log">清除日志</string>
      <string name="acc_add_rule">添加路由规则</string>
      <string name="acc_start">启动服务</string>
+@@ -829,4 +826,9 @@
+     <string name="action_more">更多</string>
+     <string name="action_clear">清除</string>
+     <string name="connection_connected_tv">已连接</string>
++    <string name="neong_no_gateway">未找到可用网关</string>
++    <string name="neong_timeout">连接超时</string>
++    <string name="neong_refused">网关拒绝了 CONNECT-IP 请求</string>
++    <string name="neong_tunnel_ended">隧道已关闭</string>
++    <string name="neong_core_failed">连接核心启动失败或已停止</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values-zh-rTW/strings.xml b/V2rayNG/app/src/main/res/values-zh-rTW/strings.xml
-index 03a1a5e..d25db37 100644
+index 03a1a5e..521e8f8 100644
 --- a/V2rayNG/app/src/main/res/values-zh-rTW/strings.xml
 +++ b/V2rayNG/app/src/main/res/values-zh-rTW/strings.xml
 @@ -1,6 +1,6 @@
@@ -1312,6 +1516,16 @@ index 03a1a5e..d25db37 100644
      <string name="acc_clear_log">清除日誌</string>
      <string name="acc_add_rule">新增路由規則</string>
      <string name="acc_start">啟動服務</string>
+@@ -829,4 +826,9 @@
+     <string name="action_more">更多</string>
+     <string name="action_clear">清除</string>
+     <string name="connection_connected_tv">已連線</string>
++    <string name="neong_no_gateway">找不到可用的閘道</string>
++    <string name="neong_timeout">連線逾時</string>
++    <string name="neong_refused">閘道拒絕了 CONNECT-IP 請求</string>
++    <string name="neong_tunnel_ended">通道已關閉</string>
++    <string name="neong_core_failed">連線核心啟動失敗或已停止</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/values/ic_neong_background.xml b/V2rayNG/app/src/main/res/values/ic_neong_background.xml
 new file mode 100644
 index 0000000..152ae7c
@@ -1323,7 +1537,7 @@ index 0000000..152ae7c
 +    <color name="ic_neong_background">#110721</color>
 +</resources>
 diff --git a/V2rayNG/app/src/main/res/values/strings.xml b/V2rayNG/app/src/main/res/values/strings.xml
-index 2844457..be3e3d5 100644
+index 2844457..580c117 100644
 --- a/V2rayNG/app/src/main/res/values/strings.xml
 +++ b/V2rayNG/app/src/main/res/values/strings.xml
 @@ -1,6 +1,6 @@
@@ -1360,14 +1574,16 @@ index 2844457..be3e3d5 100644
      <string name="acc_clear_log">Clear log</string>
      <string name="acc_add_rule">Add routing rule</string>
      <string name="acc_start">Start service</string>
-@@ -707,6 +704,7 @@
-     <string name="aether_action_use_settings">Use the settings</string>
-     <string name="aether_invalid_command">The command has to name arguments for the Aether core, with the port it listens on after --bind</string>
-     <string name="aether_unsupported_abi">The Aether core is not available for this device</string>
-+    <string name="neong_masque_unavailable">Neong could not establish a MASQUE path on this network (H3 or H2).</string>
-     <string name="aether_core_stopped">The Aether core stopped running</string>
-     <string name="aether_core_stopped_no_ech_key">The Aether core stopped: ECH is on, but no usable ECH key was found. Without one, the server name would have gone out in the clear.</string>
-     <string name="aether_core_stopped_chain_ended">Tor or Psiphon inside the Aether tunnel ended, so the connection was stopped: %1$s</string>
+@@ -840,4 +837,9 @@
+     <string name="action_more">More</string>
+     <string name="action_clear">Clear</string>
+     <string name="connection_connected_tv">Connected</string>
++    <string name="neong_no_gateway">No usable gateway found</string>
++    <string name="neong_timeout">Connection timed out</string>
++    <string name="neong_refused">Gateway rejected CONNECT-IP</string>
++    <string name="neong_tunnel_ended">Tunnel closed</string>
++    <string name="neong_core_failed">Connection core failed to start or stopped</string>
+ </resources>
 diff --git a/V2rayNG/app/src/main/res/xml/shortcuts.xml b/V2rayNG/app/src/main/res/xml/shortcuts.xml
 index f774560..1ab05a6 100644
 --- a/V2rayNG/app/src/main/res/xml/shortcuts.xml
@@ -1410,12 +1626,13 @@ index f774560..1ab05a6 100644
  </shortcuts>
 diff --git a/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt b/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt
 new file mode 100644
-index 0000000..0bc0563
+index 0000000..c3fd0a1
 --- /dev/null
 +++ b/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,41 @@
 +package com.v2ray.ang.core
 +
++import com.v2ray.ang.R
 +import org.junit.jupiter.api.Assertions.assertEquals
 +import org.junit.jupiter.api.Assertions.assertFalse
 +import org.junit.jupiter.api.Assertions.assertTrue
@@ -1439,6 +1656,14 @@ index 0000000..0bc0563
 +    }
 +
 +    @Test
++    fun failuresAreClassifiedWithoutEchoingRawLogs() {
++        assertEquals(R.string.neong_no_gateway, NeongMasque.failureMessage("no usable MASQUE gateway found"))
++        assertEquals(R.string.neong_timeout, NeongMasque.failureMessage("MASQUE tunnel ended: startup timed out"))
++        assertEquals(R.string.neong_refused, NeongMasque.failureMessage("MASQUE tunnel ended: h2 connect-ip status 400"))
++        assertEquals(R.string.neong_tunnel_ended, NeongMasque.failureMessage("MASQUE tunnel closed; reconnecting"))
++    }
++
++    @Test
 +    fun switchesOnConfirmedTransportFailure() {
 +        assertFalse(NeongMasque.shouldAdvance("CONNECT-IP status 200"))
 +        assertTrue(NeongMasque.shouldAdvance("MASQUE tunnel closed; reconnecting"))
@@ -1447,13 +1672,37 @@ index 0000000..0bc0563
 +    }
 +}
 diff --git a/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt b/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt
-index d46047f..d194e26 100644
+index d46047f..084d005 100644
 --- a/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt
 +++ b/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt
-@@ -197,6 +197,26 @@ class MainViewModelServersChangedTest {
+@@ -197,6 +197,50 @@ class MainViewModelServersChangedTest {
          viewModel.awaitServers("a", "c", "d")
      }
  
++    @Test
++    @OptIn(ExperimentalCoroutinesApi::class)
++    fun startupFailureSurvivesStopAndClearsOnRetry() = runBlocking {
++        val dispatcher = UnconfinedTestDispatcher()
++        Dispatchers.setMain(dispatcher)
++        val clock = dispatcher.scheduler
++        val source = FakeSource()
++        val viewModel = MainViewModel(mock<Application>(), SavedStateHandle(), source)
++        viewModel.awaitServers("a", "b")
++        source.events.send(MainServiceEvent.StateStartFailure("timeout"))
++        withTimeout(5_000) { viewModel.connectionError.first { it == "timeout" } }
++        source.events.send(MainServiceEvent.StateStopSuccess)
++        clock.advanceTimeBy(5_999L)
++        assertEquals("timeout", viewModel.connectionError.value)
++        clock.advanceTimeBy(1L)
++        clock.runCurrent()
++        assertNull(viewModel.connectionError.value)
++        source.events.send(MainServiceEvent.StateStartFailure("gateway"))
++        withTimeout(5_000) { viewModel.connectionError.first { it == "gateway" } }
++        source.events.send(MainServiceEvent.StateRunning)
++        viewModel.awaitStatus(MainStatus.Connected)
++        assertNull(viewModel.connectionError.value)
++    }
++
 +    @Test
 +    fun pingTapsDuringWarmUpAreIgnoredAndNeverQueued() = runBlocking {
 +        val source = FakeSource()
