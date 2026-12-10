@@ -1,5 +1,5 @@
 diff --git a/V2rayNG/app/build.gradle.kts b/V2rayNG/app/build.gradle.kts
-index 5bdca2e..6dea4ce 100644
+index 5bdca2e..40696b9 100644
 --- a/V2rayNG/app/build.gradle.kts
 +++ b/V2rayNG/app/build.gradle.kts
 @@ -20,11 +20,11 @@ android {
@@ -12,8 +12,8 @@ index 5bdca2e..6dea4ce 100644
          targetSdk = 37
 -        versionCode = 765
 -        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.5"
-+        versionCode = 773
-+        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.2.0-preview.2"
++        versionCode = 774
++        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.2.0-device-test.3"
  
          val abiFilterList = providers.gradleProperty("ABI_FILTERS").orNull?.split(';')
          splits {
@@ -120,7 +120,7 @@ index 78f3e49..d4d59c4 100644
      /**
       * The loopback port the app dials: Psiphon's or Tor's listener when one of them runs inside the
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
-index 9d5ae99..a0cc765 100644
+index 9d5ae99..c320da5 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
 @@ -58,6 +58,7 @@ import java.util.concurrent.FutureTask
@@ -177,7 +177,7 @@ index 9d5ae99..a0cc765 100644
          val chainEnd = stoppedChainEnd
          val message = stoppedMessage(stoppedForEchKey, chainEnded = chainEnd != null)
          return if (chainEnd != null) context.getString(message, chainEnd) else context.getString(message)
-@@ -1691,15 +1701,68 @@ object AetherCoreManager {
+@@ -1691,15 +1701,71 @@ object AetherCoreManager {
          }
          if (session !== target) return
          reapStale(context, listenerAddressOf(arguments))
@@ -197,12 +197,15 @@ index 9d5ae99..a0cc765 100644
 +            thread(name = "aether-core-output", isDaemon = true) { watch(target, process) }
 +            return
 +        }
-+        val route = attempt[attempt.indexOf("--ip") + 1] + "/" + attempt.first { it == "--h2" || it == "--h3" }.removePrefix("--")
++        val route = "NEOM"
 +        LogUtil.i(AppConfig.TAG, "Neong MASQUE $route starting")
 +        val failed = AtomicInteger(0)
 +        thread(name = "neong-masque-output", isDaemon = true) {
 +            try {
 +                process.inputStream.bufferedReader().forEachLine { line ->
++                    if (line.contains("NEOM probe failed ")) {
++                        target.lastProbe = line.substringAfter("NEOM probe failed ").take(64)
++                    }
 +                    if (line.contains("NEOM path=")) LogUtil.i(AppConfig.TAG, "NEOM path=" + line.substringAfter("NEOM path="))
 +                    if (line.contains("NEOM discovery started")) target.discoveryStarted = android.os.SystemClock.elapsedRealtime()
 +                    if (NeongMasque.shouldAdvance(line)) failed.compareAndSet(0, NeongMasque.failureMessage(line))
@@ -235,7 +238,7 @@ index 9d5ae99..a0cc765 100644
 +        val reason = failed.get().takeIf { it != 0 }
 +            ?: if (isAlive(process)) R.string.neong_timeout else R.string.neong_core_failed
 +        val message = target.context.getString(reason)
-+        target.neongFailure = "MASQUE · " + route.replace("v", "IPv").replace("/h", "/H") + " — " + message
++        target.neongFailure = "MASQUE · " + (target.lastProbe ?: route) + " — " + message
 +        LogUtil.w(AppConfig.TAG, "Neong MASQUE $route ended ($message)")
 +        if (isAlive(process)) endProcess(process, NeongMasque.STOP_MS)
 +        if (target.neongIndex + 1 < target.neongAttempts.size && !isAlive(process)) {
@@ -248,7 +251,7 @@ index 9d5ae99..a0cc765 100644
      }
  
      private fun forward(process: Process, source: String, onOutput: (String) -> Unit, output: Channel<String>) {
-@@ -1754,6 +1817,7 @@ object AetherCoreManager {
+@@ -1754,6 +1820,7 @@ object AetherCoreManager {
          // too, as soon as it sees no session. The core has written its last line by now.
          stoppedForEchKey = target.noEchKey
          stoppedChainEnd = target.chainEnd
@@ -256,7 +259,7 @@ index 9d5ae99..a0cc765 100644
          session = null
          return true
      }
-@@ -1766,10 +1830,14 @@ object AetherCoreManager {
+@@ -1766,10 +1833,15 @@ object AetherCoreManager {
          val port: Int,
          val arguments: List<String>,
          needsWord: Boolean,
@@ -267,13 +270,14 @@ index 9d5ae99..a0cc765 100644
 -        var process: Process? = null
 +        @Volatile var process: Process? = null
 +        @Volatile var discoveryStarted: Long? = null
++        @Volatile var lastProbe: String? = null
 +        var neongIndex = 0
 +        @Volatile var neongFailure: String? = null
  
          @Volatile
          var wordSeen: Boolean = !needsWord
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt
-index 86e7ded..408c802 100644
+index 86e7ded..62e264a 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt
 @@ -68,6 +68,41 @@ object CoreConfigManager {
@@ -353,10 +357,10 @@ index 6d857b9..cc380da 100644
          }
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
 new file mode 100644
-index 0000000..08bc413
+index 0000000..fe9859a
 --- /dev/null
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,56 @@
 +package com.v2ray.ang.core
 +
 +import android.content.Context
@@ -368,7 +372,7 @@ index 0000000..08bc413
 +/** Automatic MASQUE options for an imported Neong proxy profile. */
 +internal object NeongMasque {
 +    const val TAG = "neong-masque"
-+    const val ATTEMPT_MS = 7_000L
++    const val ATTEMPT_MS = 22_000L
 +    const val POLL_MS = 180L
 +    const val STOP_MS = 250L
 +
@@ -380,8 +384,6 @@ index 0000000..08bc413
 +        val caps = visible?.let(manager::getNetworkCapabilities)
 +        val physical = if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true) {
 +            visible
-+        } else if (android.os.Build.VERSION.SDK_INT >= 31) {
-+            caps?.underlyingNetworks?.singleOrNull()
 +        } else null
 +        val link = physical?.let(manager::getLinkProperties)
 +        val routes = link?.routes?.filter { it.isDefaultRoute }?.takeIf { it.isNotEmpty() }
@@ -397,19 +399,12 @@ index 0000000..08bc413
 +    }
 +
 +    internal fun commands(hasIpv6: Boolean?, arguments: List<String>): List<List<String>> =
-+        attempts(hasIpv6).map { (family, transport) ->
-+            // Aether's cached gateways are keyed by transport only and can override --ip.
-+            arguments + listOf("--no-quick-reconnect", "--ip", family, transport, "--neom-family=" + if (hasIpv6 == false) "v4" else "both", "--startup-secs", "6", "--validate-secs", "4")
-+        }
-+
-+    internal fun attempts(hasIpv6: Boolean?): List<Pair<String, String>> {
-+        val families = when (hasIpv6) {
-+            true -> listOf("v6", "v4")
-+            false -> listOf("v4")
-+            null -> listOf("v4", "v6")
-+        }
-+        return listOf("--h2", "--h3").flatMap { transport -> families.map { it to transport } }
-+    }
++        // One persistent runtime owns the family and transport queue, including H3 fallback.
++        listOf(arguments + listOf(
++            "--no-quick-reconnect", "--ip", if (hasIpv6 == true) "v6" else "v4", "--h2",
++            if (hasIpv6 == false) "--neom-family=v4" else "--neom-family=both",
++            "--startup-secs", "6", "--validate-secs", "4",
++        ))
 +
 +    fun failureMessage(line: String): Int = when {
 +        line.contains("no usable MASQUE gateway found") -> R.string.neong_no_gateway
@@ -469,6 +464,29 @@ index 97d3840..aa499ce 100644
          LogUtil.i(
              AppConfig.TAG,
              "Found new version: $latestVersion (current: ${BuildConfig.VERSION_NAME})"
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
+index 62b3ac9..5bef080 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
+@@ -81,11 +81,16 @@ class NetworkMonitor(
+ 
+         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+             // it's a good idea to refresh capabilities
+-            onUnderlyingNetworksChanged(arrayOf(network))
++            synchronized(lock) {
++                if (upstream == network) onUnderlyingNetworksChanged(arrayOf(network))
++            }
+         }
+ 
+         override fun onLost(network: Network) {
+-            onUnderlyingNetworksChanged(null)
++            synchronized(lock) {
++                // A late loss callback for Wi-Fi must not clear the new cellular network.
++                if (upstream == network) onUnderlyingNetworksChanged(null)
++            }
+         }
+     }
+ 
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt
 index 5bf2467..a562d6d 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/MainActivity.kt
@@ -1642,10 +1660,10 @@ index f774560..1ab05a6 100644
  </shortcuts>
 diff --git a/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt b/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt
 new file mode 100644
-index 0000000..c3fd0a1
+index 0000000..ae978c8
 --- /dev/null
 +++ b/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,36 @@
 +package com.v2ray.ang.core
 +
 +import com.v2ray.ang.R
@@ -1656,18 +1674,13 @@ index 0000000..c3fd0a1
 +
 +class NeongMasqueTest {
 +    @Test
-+    fun triesH2AcrossAvailableFamiliesBeforeH3() {
-+        assertEquals(listOf("v6" to "--h2", "v4" to "--h2", "v6" to "--h3", "v4" to "--h3"), NeongMasque.attempts(true))
-+        assertEquals(listOf("v4" to "--h2", "v4" to "--h3"), NeongMasque.attempts(false))
-+        assertEquals(listOf("v4" to "--h2", "v6" to "--h2", "v4" to "--h3", "v6" to "--h3"), NeongMasque.attempts(null))
-+    }
-+
-+    @Test
-+    fun eachAttemptScansItsOwnFamilyWithoutReusingStaleGateways() {
-+        val commands = NeongMasque.commands(true, listOf("--masque"))
-+        assertEquals(4, commands.size)
-+        commands.zip(NeongMasque.attempts(true)).forEach { (command, attempt) ->
-+            assertEquals(listOf("--masque", "--no-quick-reconnect", "--ip", attempt.first, attempt.second), command.take(5))
++    fun oneRuntimeOwnsFallbackAndPrefersH2() {
++        for (v6 in listOf(true, false, null)) {
++            val command = NeongMasque.commands(v6, listOf("--masque")).single()
++            assertTrue("--h2" in command)
++            assertTrue("--no-quick-reconnect" in command)
++            assertEquals(if (v6 == true) "v6" else "v4", command[command.indexOf("--ip") + 1])
++            assertTrue((if (v6 == false) "--neom-family=v4" else "--neom-family=both") in command)
 +        }
 +    }
 +
@@ -1742,27 +1755,3 @@ index d46047f..084d005 100644
      @Test
      fun theCurrentServerTestTakesTheTwoRepliesOfItsOwnRequestOnly() = runBlocking {
          // PattNG: the service answers the delay and then the IP lookup of one request. A cancel before the delay ends the
-
-diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
---- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
-+++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
-@@ -82,9 +82,14 @@
-         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-             // it's a good idea to refresh capabilities
--            onUnderlyingNetworksChanged(arrayOf(network))
--        }
--
--        override fun onLost(network: Network) {
--            onUnderlyingNetworksChanged(null)
-+            synchronized(lock) {
-+                if (upstream == network) onUnderlyingNetworksChanged(arrayOf(network))
-+            }
-+        }
-+
-+        override fun onLost(network: Network) {
-+            synchronized(lock) {
-+                // A late loss callback for Wi-Fi must not clear the new cellular network.
-+                if (upstream == network) onUnderlyingNetworksChanged(null)
-+            }
-         }
-     }

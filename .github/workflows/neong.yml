@@ -181,7 +181,7 @@ jobs:
             emulator.log
 
   publish_device_test:
-    if: github.ref == 'refs/heads/neom-development' && startsWith(github.event.head_commit.message, 'Ship device-test.2')
+    if: github.ref == 'refs/heads/neom-development' && startsWith(github.event.head_commit.message, 'Ship device-test.3')
     needs: device_test
     runs-on: ubuntu-latest
     permissions:
@@ -195,8 +195,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          gh release create neong-v0.2.0-device-test.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title 'NEOM Android ARM64 device-test 2' \
+          gh release create neong-v0.2.0-device-test.3 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title 'NEOM Android ARM64 device-test 3' \
             --notes 'Experimental debug signer. Verified build, source-core comparison, Android unit tests, emulator installation, repeated cold launches and screen wake. Field validation on Iranian carriers and physical ARM64 phones remains outstanding. Back up profiles before replacing a differently signed build.' neong-arm64-v8a.apk SHA256SUMS
 
   publish:

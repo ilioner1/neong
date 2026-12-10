@@ -34,9 +34,38 @@ pub fn group(samples: &[(&Samples, bool)], limit: usize) -> Vec<usize> {
     let floor = samples.iter().map(|s| s.0.smoothed).min().unwrap_or(0);
     order.into_iter().filter(|&i| samples[i].0.smoothed <= floor + 35 + if samples[i].1 { 5 } else { 0 }).take(limit).collect()
 }
+pub fn retry_delay(consecutive: u32, limited: bool, active: bool) -> u64 {
+    if limited { 60 }
+    else if !active && consecutive >= 8 { u64::from((consecutive / 4).min(30)) }
+    else { 1 }
+}
+
+pub fn assignment_cost(flows: usize, latency: u64, loss: u64, failures: u8) -> u64 {
+    (1 + flows as u64) * latency.max(1) * (100 + loss + u64::from(failures) * 50)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pacing_and_service_limits() {
+        assert_eq!(retry_delay(0,false,true),1);
+        assert_eq!(retry_delay(9,false,false),2);
+        assert_eq!(retry_delay(500,false,false),30);
+        assert_eq!(retry_delay(1,true,true),60);
+    }
+    #[test]
+    fn distribute_six_concurrent_flows_and_discount_loss() {
+        let mut loads = [0usize;6];
+        for _ in 0..6 {
+            let i=(0..6).min_by_key(|&i| assignment_cost(loads[i],100+i as u64*5,0,0)).unwrap();
+            loads[i]+=1;
+        }
+        assert_eq!(loads,[1;6]);
+        assert!(assignment_cost(0,100,35,0)>assignment_cost(0,120,0,0));
+        assert!(assignment_cost(0,100,0,1)>assignment_cost(0,120,0,0));
+    }
+
     #[test]
     fn sample_window_expires_old_values() {
         let mut s=Samples::default();

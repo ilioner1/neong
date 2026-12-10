@@ -159,11 +159,14 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
     let mut probes = JoinSet::new();
     let mut probing = HashSet::new();
     let mut flows = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut scanned = 0u64;
     let mut last_stats = Instant::now();
-    let mut last_probe = Instant::now();
+    let mut unavailable_since: Option<Instant> = None;
+    let mut served = false;
+    let mut recent_results: VecDeque<String> = VecDeque::new();
+    let mut successes = 0u64;
     let mut last_failure = "none";
     let mut consecutive_failures = 0u32;
     let mut scan_after = Instant::now();
@@ -175,16 +178,26 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
             _ = tick.tick() => {
                 paths.retain(|p| !p.hop.exit.is_finished());
                 regroup(&mut paths);
+                if paths.iter().any(|p| p.active) {
+                    served = true;
+                    unavailable_since = None;
+                } else if served && unavailable_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(22) {
+                    return Err(AetherError::Other("NEOM all paths unavailable".into()));
+                }
                 if checks.is_empty() {
                     if let Some(p) = paths.iter_mut().filter(|p| p.checked.elapsed() >= Duration::from_secs(30)).min_by_key(|p| p.checked) {
                         let stack = p.hop.stack.clone();
                         let ip = p.ip;
                         p.checked = Instant::now();
-                        checks.spawn(async move { (ip,measure(&stack).await) });
+                        let generation = Arc::clone(&p.traffic);
+                        checks.spawn(async move {
+                            let ms = tokio::time::timeout(Duration::from_secs(8),measure(&stack)).await.ok().and_then(|v| v.ok());
+                            (ip,generation,ms)
+                        });
                     }
                 }
                 // Keep at most six active sessions, two spares and two handshakes.
-                if Instant::now() >= scan_after && probes.len() < 2 && (paths.len() < 8 || last_probe.elapsed() >= Duration::from_secs(30)) {
+                if Instant::now() >= scan_after && probes.len() < 2 {
                     let pos = queue.iter().position(|c| c.due <= Instant::now() && !probing.contains(&c.ip) && !paths.iter().any(|p| p.ip==c.ip));
                     if let Some(pos) = pos {
                         let c = queue.remove(pos).unwrap();
@@ -208,15 +221,16 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                             (c,outcome)
                         });
                         scanned += 1;
-                        last_probe = Instant::now();
+                        scan_after = Instant::now() + Duration::from_secs(1);
                         last_scan_unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                     }
                 }
-                if last_stats.elapsed() >= Duration::from_secs(15) {
+                if last_stats.elapsed() >= Duration::from_secs(5) {
                     let current: HashSet<_> = paths.iter().filter(|p| p.active).map(|p| p.ip).collect();
                     replacements += last_group.difference(&current).count() as u64;
                     last_group = current;
                     let mut status = format!("scanned={} active={} standby={} changes={} last_scan_unix={last_scan_unix} failure={}\n", scanned,last_group.len(),paths.iter().filter(|p| p.healthy && !p.active).count(),replacements,last_failure);
+                    status.push_str(&format!("bank=601 admitted_total={successes} pending={} queued={}\n",probes.len(),queue.len()));
                     for p in &mut paths {
                         let up = p.traffic.up.load(Relaxed);
                         let down = p.traffic.down.load(Relaxed);
@@ -237,7 +251,8 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                         }
                         log::info!("NEOM path={} transport={} active={} trace_ms={} p95_ms={} jitter_ms={} flows={} up={} down={} scans={}",p.ip,if p.h2 {"h2"}else{"h3"},p.active,p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),p.traffic.up.load(Relaxed),p.traffic.down.load(Relaxed),scanned);
                     }
-                    if let Some(key)=&cache {
+                    for record in &recent_results { status.push_str(record); }
+                    if let Some(key)=cache.as_ref().filter(|_| !last_group.is_empty()) {
                         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                         let mut recent=format!("{now}\n{key}\n");
                         for p in paths.iter().filter(|p| p.active) {
@@ -252,9 +267,9 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                 }
             }
             Some(result) = checks.join_next(), if !checks.is_empty() => {
-                let (ip,measurement) = result.map_err(|_| AetherError::Other("NEOM health task ended".into()))?;
-                if let Some(p) = paths.iter_mut().find(|p| p.ip==ip) {
-                    if let Ok(ms)=measurement { p.samples.observe(ms); p.healthy=true; p.health_failures=0; }
+                let (ip,generation,measurement) = result.map_err(|_| AetherError::Other("NEOM health task ended".into()))?;
+                if let Some(p) = paths.iter_mut().find(|p| p.ip==ip && Arc::ptr_eq(&p.traffic,&generation)) {
+                    if let Some(ms)=measurement { p.samples.observe(ms); p.healthy=true; p.health_failures=0; }
                     else { p.health_failures=p.health_failures.saturating_add(1); p.healthy=p.health_failures<2; }
                 }
                 paths.retain(|p| p.healthy || p.traffic.flows.load(Relaxed)>0);
@@ -263,7 +278,13 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
             Some(result) = probes.join_next(), if !probes.is_empty() => {
                 let (mut candidate,path) = result.map_err(|_| AetherError::Other("NEOM probe task ended".into()))?;
                 probing.remove(&candidate.ip);
+                let family = if candidate.ip.is_ipv4() {"IPv4"} else {"IPv6"};
+                let protocol = if candidate.h2 {"H2"} else {"H3"};
+                if recent_results.len() == 12 { recent_results.pop_front(); }
+                let outcome = path.as_ref().err().copied().unwrap_or("validated");
+                recent_results.push_back(format!("{} {protocol} {outcome}\n",candidate.ip));
                 if let Ok(path) = path {
+                    successes += 1;
                     consecutive_failures=0;
                     candidate.failures=0;
                     paths.push(path);
@@ -275,14 +296,14 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                         regroup(&mut paths);
                     }
                 } else if let Err(reason)=path {
+                    if !paths.iter().any(|p| p.active) {
+                        log::warn!("NEOM probe failed {family}/{protocol} {reason}");
+                    }
                     last_failure=reason;
                     candidate.failures=candidate.failures.saturating_add(1);
                     consecutive_failures=consecutive_failures.saturating_add(1);
-                    if reason=="rate limited" {
-                        scan_after=Instant::now()+Duration::from_secs(60);
-                    } else if consecutive_failures>=8 {
-                        scan_after=Instant::now()+Duration::from_secs((consecutive_failures/4).min(30) as u64);
-                    }
+                    let pause = crate::neom_score::retry_delay(consecutive_failures,reason=="rate limited",paths.iter().any(|p| p.active));
+                    if pause > 1 { scan_after = scan_after.max(Instant::now()+Duration::from_secs(pause)); }
                 }
                 candidate.due=Instant::now()+Duration::from_secs(5u64 << candidate.failures.min(6));
                 queue.push_back(candidate);
@@ -291,9 +312,10 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
             accepted = listeners.socks.accept(), if flows.len()<256 && paths.iter().any(|p| p.active && !p.hop.exit.is_finished()) => {
                 let (socket,_) = accepted.map_err(|e| AetherError::Other(format!("NEOM listener: {e}")))?;
                 let Some(p) = paths.iter().filter(|p| p.active && !p.hop.exit.is_finished()).min_by_key(|p| (
-                    (1+p.traffic.flows.load(Relaxed) as u64)*{
+                    {
                         let m=p.transport.lock();
-                        (if m.latency.smoothed>0 {m.latency.cost()} else {p.samples.cost()}).max(1) * (100+m.loss_penalty+u64::from(p.health_failures)*50)
+                        let latency=if m.latency.smoothed>0 {m.latency.cost()} else {p.samples.cost()};
+                        crate::neom_score::assignment_cost(p.traffic.flows.load(Relaxed),latency,m.loss_penalty,p.health_failures)
                     },
                     p.traffic.assignments.load(Relaxed))) else {continue};
                 p.traffic.flows.fetch_add(1,Relaxed);
