@@ -19,7 +19,7 @@
 +        if let Some(value) = arg.strip_prefix("--neom-family=") {
 +            neom_family = Some(value.to_owned());
 +            false
-+        } else { !arg.starts_with("--neom-cache=") }
++        } else { !(arg.starts_with("--neom-cache=") || arg.starts_with("--neom-nat64=")) }
 +    });
      if cli::parse_args(args)? == cli::Parsed::Done {
          return Ok(());

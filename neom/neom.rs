@@ -22,6 +22,9 @@ struct Live {
     h2: bool,
     samples: Samples,
     checked: Instant,
+    handshake_ms: u64,
+    last_bytes: (u64,u64),
+    last_sample: Instant,
     traffic: Arc<Traffic>,
     active: bool,
     healthy: bool,
@@ -37,6 +40,29 @@ fn candidates(first_v6: bool, prefer_h2: bool, allow_v6: bool, allow_v4: bool) -
     let mut v6: Vec<_> = prober::MASQUE_GATEWAYS_V6.iter().filter_map(|s| s.parse::<IpAddr>().ok()).collect();
     // Bounded samples of the pinned upstream consumer WARP prefix.
     for i in 2..=64 { v6.push(std::net::Ipv6Addr::new(0x2606,0x4700,0x103,0,0,0,0,i).into()); }
+    if allow_v6 && !allow_v4 {
+        let prefix = std::env::args().find_map(|arg| {
+            arg.strip_prefix("--neom-nat64=")?.parse::<std::net::Ipv6Addr>().ok()
+        });
+        if let Some(prefix) = prefix {
+            let base = u128::from(prefix);
+            if base as u32 == 0 {
+                let translated = v4.iter().filter_map(|ip| match ip {
+                    IpAddr::V4(v) => Some(IpAddr::V6(std::net::Ipv6Addr::from(base | u128::from(u32::from(*v))))),
+                    _ => None,
+                });
+                // Interleave native and synthesized destinations from the start.
+                let mut merged = Vec::new();
+                let mut native = v6.into_iter();
+                for addr in translated {
+                    merged.extend(native.next());
+                    merged.push(addr);
+                }
+                merged.extend(native);
+                v6 = merged;
+            }
+        }
+    }
     if !allow_v6 { v6.clear(); }
     if !allow_v4 { v4.clear(); }
     let (first, second) = if first_v6 { (&v6,&v4) } else { (&v4,&v6) };
@@ -61,12 +87,14 @@ async fn measure(stack: &netstack::StackHandle) -> Result<u64> {
     Ok(elapsed.as_millis() as u64)
 }
 async fn open(identity: &account::Identity, ip: IpAddr, h2: bool) -> Result<Live> {
+    let started = Instant::now();
     let hop = establish_masque(identity, SocketAddr::new(ip,443), tls::session_ech(), h2,
         if h2 { H2_TUNNEL_MTU } else { TUNNEL_MTU }, quic::MAX_DATAGRAM_SIZE, true,
         Duration::from_secs(5),"NEOM").await?;
+    let handshake_ms = started.elapsed().as_millis() as u64;
     let mut samples = Samples::default();
     samples.observe(measure(&hop.stack).await?);
-    Ok(Live {hop,ip,h2,samples,checked:Instant::now(),traffic:Arc::default(),active:false,healthy:true})
+    Ok(Live {hop,ip,h2,samples,handshake_ms,last_bytes:(0,0),last_sample:Instant::now(),checked:Instant::now(),traffic:Arc::default(),active:false,healthy:true})
 }
 fn regroup(paths: &mut [Live]) {
     let indices: Vec<_> = (0..paths.len()).filter(|&i| paths[i].healthy && !paths[i].hop.exit.is_finished()).collect();
@@ -138,11 +166,16 @@ pub(crate) async fn run(identity: account::Identity, listeners: Listeners, famil
                     replacements += last_group.difference(&current).count() as u64;
                     last_group = current;
                     let mut status = format!("scanned={} active={} standby={} changes={} failure={}\n", scanned,last_group.len(),paths.iter().filter(|p| p.healthy && !p.active).count(),replacements,last_failure);
-                    for p in &paths {
+                    for p in &mut paths {
                         let up = p.traffic.up.load(Relaxed);
                         let down = p.traffic.down.load(Relaxed);
+                        let secs = p.last_sample.elapsed().as_secs_f64().max(0.001);
+                        let up_rate = ((up - p.last_bytes.0) as f64 / secs) as u64;
+                        let down_rate = ((down - p.last_bytes.1) as f64 / secs) as u64;
+                        p.last_bytes = (up,down);
+                        p.last_sample = Instant::now();
                         use std::fmt::Write;
-                        let _ = writeln!(status,"{} {} {} trace={}ms p95={}ms jitter={}ms flows={} up={}B down={}B",p.ip,if p.h2 {"H2"} else {"H3"},if !p.healthy {"degraded"} else if p.active {"active"} else {"standby"},p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),up,down);
+                        let _ = writeln!(status,"{} {} {} trace={}ms p95={}ms jitter={}ms flows={} up={}B down={}B up_Bps={up_rate} down_Bps={down_rate} handshake_ms={}",p.ip,if p.h2 {"H2"} else {"H3"},if !p.healthy {"degraded"} else if p.active {"active"} else {"standby"},p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),up,down,p.handshake_ms);
                         log::info!("NEOM path={} transport={} active={} trace_ms={} p95_ms={} jitter_ms={} flows={} up={} down={} scans={}",p.ip,if p.h2 {"h2"}else{"h3"},p.active,p.samples.smoothed,p.samples.p95(),p.samples.jitter,p.traffic.flows.load(Relaxed),p.traffic.up.load(Relaxed),p.traffic.down.load(Relaxed),scanned);
                     }
                     if let Some(key)=&cache {

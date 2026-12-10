@@ -272,18 +272,19 @@ diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt b
 index 86e7ded..408c802 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreConfigManager.kt
-@@ -68,6 +68,40 @@ object CoreConfigManager {
+@@ -68,6 +68,41 @@ object CoreConfigManager {
                  // The key of the exit-node carries the content of that profile, so that a test tells it from a changed one.
                  withNodeContent(routed, node)
              }
 +            val primary = configContext.resolvedOutbounds.firstOrNull { it.tag == AppConfig.TAG_PROXY }
 +            val proxy = v2rayConfig.outbounds.firstOrNull { it.tag == AppConfig.TAG_PROXY }
-+            if (core == null && primary?.resolvedType == CoreResolvedType.NORMAL && proxy != null &&
-+                primary.entry.profile.configType in setOf(
++            if (core == null && primary?.resolvedType == CoreResolvedType.NORMAL) {
++                if (proxy == null || primary.entry.profile.configType !in setOf(
 +                    EConfigType.VLESS, EConfigType.VMESS, EConfigType.TROJAN, EConfigType.SHADOWSOCKS,
 +                    EConfigType.SOCKS, EConfigType.HTTP,
-+                ) && proxy.streamSettings?.network.orEmpty() in setOf("", "tcp", "raw", "grpc", "xhttp", "ws", "httpupgrade")
-+            ) {
++                ) || proxy.streamSettings?.network.orEmpty() !in setOf("", "tcp", "raw", "grpc", "xhttp", "ws", "httpupgrade")) {
++                    return ConfigResult(false, guid, errorMessage = "NEOM requires a supported TCP-based proxy profile")
++                }
 +                if (!AetherCoreManager.isSupported(context)) {
 +                    return ConfigResult(false, guid, errorMessage = "Neong MASQUE requires the ARM64 core")
 +                }
@@ -351,7 +352,7 @@ new file mode 100644
 index 0000000..08bc413
 --- /dev/null
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,65 @@
 +package com.v2ray.ang.core
 +
 +import android.content.Context
@@ -371,16 +372,24 @@ index 0000000..08bc413
 +        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return commands(null, arguments)
 +        // Ignore idle interfaces. During handover or when a VPN hides the physical
 +        // network, try IPv4 first but retain IPv6 as a fallback.
-+        val active = manager.activeNetwork
-+        val caps = active?.let { manager.getNetworkCapabilities(it) }
-+        val routes = if (active != null && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true) {
-+            manager.getLinkProperties(active)?.routes?.filter { it.isDefaultRoute }
++        val visible = manager.activeNetwork
++        val caps = visible?.let(manager::getNetworkCapabilities)
++        val physical = if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true) {
++            visible
++        } else if (android.os.Build.VERSION.SDK_INT >= 31) {
++            caps?.underlyingNetworks?.singleOrNull()
 +        } else null
-+        val hasIpv6 = routes?.takeIf { it.isNotEmpty() }?.any { it.destination.address is Inet6Address }
-+        val network = active?.takeIf { caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true }
++        val link = physical?.let(manager::getLinkProperties)
++        val routes = link?.routes?.filter { it.isDefaultRoute }?.takeIf { it.isNotEmpty() }
++        val hasIpv6 = routes?.any { it.destination.address is Inet6Address }
++        val v6Only = routes?.none { it.destination.address is java.net.Inet4Address } == true
 +        val boot = android.provider.Settings.Global.getInt(context.contentResolver, "boot_count", -1)
-+        val cache = if (network != null && boot >= 0) listOf("--neom-cache=$boot-${network.networkHandle}") else emptyList()
-+        return commands(hasIpv6, arguments).map { it + cache }
++        val cache = if (physical != null && boot >= 0) listOf("--neom-cache=$boot-${physical.networkHandle}") else emptyList()
++        val prefix = if (android.os.Build.VERSION.SDK_INT >= 30 && v6Only) link?.nat64Prefix else null
++        val nat64 = prefix?.takeIf { it.prefixLength == 96 }?.address?.hostAddress?.let { listOf("--neom-nat64=$it") }.orEmpty()
++        return commands(hasIpv6, arguments).filter { !v6Only || "v6" in it }.map { args ->
++            args.map { if (v6Only && it == "--neom-family=both") "--neom-family=v6" else it } + cache + nat64
++        }
 +    }
 +
 +    internal fun commands(hasIpv6: Boolean?, arguments: List<String>): List<List<String>> =
@@ -1729,3 +1738,27 @@ index d46047f..084d005 100644
      @Test
      fun theCurrentServerTestTakesTheTwoRepliesOfItsOwnRequestOnly() = runBlocking {
          // PattNG: the service answers the delay and then the IP lookup of one request. A cancel before the delay ends the
+
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/service/NetworkMonitor.kt
+@@ -82,9 +82,14 @@
+         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+             // it's a good idea to refresh capabilities
+-            onUnderlyingNetworksChanged(arrayOf(network))
+-        }
+-
+-        override fun onLost(network: Network) {
+-            onUnderlyingNetworksChanged(null)
++            synchronized(lock) {
++                if (upstream == network) onUnderlyingNetworksChanged(arrayOf(network))
++            }
++        }
++
++        override fun onLost(network: Network) {
++            synchronized(lock) {
++                // A late loss callback for Wi-Fi must not clear the new cellular network.
++                if (upstream == network) onUnderlyingNetworksChanged(null)
++            }
+         }
+     }
