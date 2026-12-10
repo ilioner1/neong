@@ -1,5 +1,5 @@
 diff --git a/V2rayNG/app/build.gradle.kts b/V2rayNG/app/build.gradle.kts
-index 5bdca2e..41c9088 100644
+index 5bdca2e..c778f43 100644
 --- a/V2rayNG/app/build.gradle.kts
 +++ b/V2rayNG/app/build.gradle.kts
 @@ -20,11 +20,11 @@ android {
@@ -12,8 +12,8 @@ index 5bdca2e..41c9088 100644
          targetSdk = 37
 -        versionCode = 765
 -        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "2.4.5"
-+        versionCode = 769
-+        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.1.4"
++        versionCode = 770
++        versionName = providers.gradleProperty("pattngVersion").orNull?.takeIf { it.isNotBlank() } ?: "0.1.5"
  
          val abiFilterList = providers.gradleProperty("ABI_FILTERS").orNull?.split(';')
          splits {
@@ -120,10 +120,10 @@ index 78f3e49..d4d59c4 100644
      /**
       * The loopback port the app dials: Psiphon's or Tor's listener when one of them runs inside the
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
-index 9d5ae99..5b4c572 100644
+index 9d5ae99..b365778 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/AetherCoreManager.kt
-@@ -326,6 +326,9 @@ object AetherCoreManager {
+@@ -326,8 +326,14 @@ object AetherCoreManager {
      @Volatile
      private var stoppedChainEnd: String? = null
  
@@ -132,8 +132,13 @@ index 9d5ae99..5b4c572 100644
 +
      val isRunning: Boolean get() = session != null
  
++    internal val neongReady: Boolean
++        get() = session?.let { it.neongAttempts.isNotEmpty() && it.wordSeen } == true
++
      fun isSupported(context: Context): Boolean = binary(context).canExecute()
-@@ -1005,18 +1008,20 @@ object AetherCoreManager {
+ 
+     /** Whether this build ships the Psiphon client; without it a profile with Psiphon cannot connect. */
+@@ -1005,18 +1011,20 @@ object AetherCoreManager {
          val appContext = context.applicationContext
          var logLevel = coreLogLevel(MmkvManager.decodeSettingsString(AppConfig.PREF_LOGLEVEL))
          // The ready word is an info line; a quieter setting must not leave a Psiphon session waiting for it.
@@ -156,7 +161,7 @@ index 9d5ae99..5b4c572 100644
          lifecycle.execute { open(next, appContext, arguments, afterProbes, core.exit.key) }
      }
  
-@@ -1061,6 +1066,7 @@ object AetherCoreManager {
+@@ -1061,6 +1069,7 @@ object AetherCoreManager {
  
      /** What to tell the user of the session core that ended on its own last, or was ended for it, in the words it ended with. */
      fun stoppedMessage(context: Context): String {
@@ -164,7 +169,7 @@ index 9d5ae99..5b4c572 100644
          val chainEnd = stoppedChainEnd
          val message = stoppedMessage(stoppedForEchKey, chainEnded = chainEnd != null)
          return if (chainEnd != null) context.getString(message, chainEnd) else context.getString(message)
-@@ -1691,15 +1697,56 @@ object AetherCoreManager {
+@@ -1691,15 +1700,65 @@ object AetherCoreManager {
          }
          if (session !== target) return
          reapStale(context, listenerAddressOf(arguments))
@@ -183,6 +188,8 @@ index 9d5ae99..5b4c572 100644
 +            thread(name = "aether-core-output", isDaemon = true) { watch(target, process) }
 +            return
 +        }
++        val route = attempt[attempt.indexOf("--ip") + 1] + "/" + attempt.first { it == "--h2" || it == "--h3" }.removePrefix("--")
++        LogUtil.i(AppConfig.TAG, "Neong MASQUE $route starting")
 +        val failed = AtomicBoolean()
 +        thread(name = "neong-masque-output", isDaemon = true) {
 +            try {
@@ -195,16 +202,17 @@ index 9d5ae99..5b4c572 100644
 +            }
 +        }
 +        thread(name = "neong-masque-health", isDaemon = true) {
-+            monitorNeong(target, process, failed, exitKey)
++            monitorNeong(target, process, failed, exitKey, route)
 +        }
 +    }
 +
-+    private fun monitorNeong(target: Session, process: Process, failed: AtomicBoolean, exitKey: String) {
++    private fun monitorNeong(target: Session, process: Process, failed: AtomicBoolean, exitKey: String, route: String) {
 +        val deadline = android.os.SystemClock.elapsedRealtime() + NeongMasque.ATTEMPT_MS
 +        while (session === target && isAlive(process) && !failed.get()) {
 +            if (!target.wordSeen) {
 +                if (answersSocks(target.port) && !failed.get() && isAlive(process)) {
 +                    target.wordSeen = true
++                    LogUtil.i(AppConfig.TAG, "Neong MASQUE $route ready")
 +                } else if (android.os.SystemClock.elapsedRealtime() >= deadline) {
 +                    break
 +                }
@@ -212,8 +220,14 @@ index 9d5ae99..5b4c572 100644
 +            if (process.waitFor(NeongMasque.POLL_MS, TimeUnit.MILLISECONDS)) break
 +        }
 +        if (session !== target) return
-+        if (isAlive(process)) endProcess(process, NeongMasque.STOP_MS)
 +        target.wordSeen = false
++        val reason = when {
++            failed.get() -> "gateway failure"
++            !isAlive(process) -> "core exited"
++            else -> "startup timeout"
++        }
++        LogUtil.w(AppConfig.TAG, "Neong MASQUE $route ended ($reason)")
++        if (isAlive(process)) endProcess(process, NeongMasque.STOP_MS)
 +        if (target.neongIndex + 1 < target.neongAttempts.size && !isAlive(process)) {
 +            target.neongIndex++
 +            lifecycle.execute { open(target, target.context, target.arguments, false, exitKey) }
@@ -223,7 +237,7 @@ index 9d5ae99..5b4c572 100644
      }
  
      private fun forward(process: Process, source: String, onOutput: (String) -> Unit, output: Channel<String>) {
-@@ -1754,6 +1801,7 @@ object AetherCoreManager {
+@@ -1754,6 +1813,7 @@ object AetherCoreManager {
          // too, as soon as it sees no session. The core has written its last line by now.
          stoppedForEchKey = target.noEchKey
          stoppedChainEnd = target.chainEnd
@@ -231,7 +245,7 @@ index 9d5ae99..5b4c572 100644
          session = null
          return true
      }
-@@ -1766,10 +1814,12 @@ object AetherCoreManager {
+@@ -1766,10 +1826,12 @@ object AetherCoreManager {
          val port: Int,
          val arguments: List<String>,
          needsWord: Boolean,
@@ -290,12 +304,45 @@ index 86e7ded..408c802 100644
              return toConfigResult(context, configContext, v2rayConfig, core)
          } catch (e: Exception) {
              LogUtil.e(AppConfig.TAG, "Failed to get V2ray config", e)
+diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt
+index 6d857b9..cc380da 100644
+--- a/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt
++++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreServiceManager.kt
+@@ -57,6 +57,7 @@ object CoreServiceManager {
+     private var currentConfig: ProfileItem? = null
+ 
+     /** The Aether core the running configuration depends on, null when it has no Aether outbound. */
++    @Volatile
+     private var currentAether: AetherCore? = null
+     private var processFinder: XrayProcessFinder? = null
+     private var browserDialer: IDialerService? = null
+@@ -79,6 +80,7 @@ object CoreServiceManager {
+ 
+     /** Owns the Aether warm-up wait; cancelled on every start and stop so a stale wait cannot report. */
+     private val aetherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    @Volatile
+     private var aetherWarmUpJob: Job? = null
+ 
+     /** Set once an Aether exit has stopped the service, so a second report of the same exit is a no-op. */
+@@ -669,7 +671,11 @@ object CoreServiceManager {
+      */
+     private fun measureV2rayDelay(requestId: String) {
+         val service = getService() ?: return
+-        if (!isRunning() || isReloading) {
++        // A running broadcast can arrive before the connecting message. Do not start a
++        // measurement or cancel another job while the automatic transport is opening.
++        if (!isRunning() || isReloading || isAetherWarmingUp() ||
++            (currentAether?.neongAutomatic == true && !AetherCoreManager.neongReady)
++        ) {
+             MessageHelper.sendMsg2UI(service, AppConfig.MSG_MEASURE_DELAY_CANCEL, "", requestId)
+             return
+         }
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
 new file mode 100644
-index 0000000..102fa2a
+index 0000000..cac1c8e
 --- /dev/null
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/core/NeongMasque.kt
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,46 @@
 +package com.v2ray.ang.core
 +
 +import android.content.Context
@@ -311,27 +358,36 @@ index 0000000..102fa2a
 +    const val STOP_MS = 250L
 +
 +    fun attempts(context: Context, arguments: List<String>): List<List<String>> {
-+        val manager = context.getSystemService(ConnectivityManager::class.java)
-+        val hasIpv6 = manager?.allNetworks?.any { network ->
-+            val caps = manager.getNetworkCapabilities(network)
-+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true ||
-+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@any false
-+            manager.getLinkProperties(network)?.routes?.any { route ->
-+                route.isDefaultRoute && route.destination.address is Inet6Address
-+            } == true
-+        } ?: false
-+        return attempts(hasIpv6).map { (family, transport) ->
-+            arguments + listOf("--ip", family, transport, "--startup-secs", "6", "--validate-secs", "4")
-+        }
++        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return commands(null, arguments)
++        // Ignore idle interfaces. During handover or when a VPN hides the physical
++        // network, try IPv4 first but retain IPv6 as a fallback.
++        val active = manager.activeNetwork
++        val caps = active?.let { manager.getNetworkCapabilities(it) }
++        val routes = if (active != null && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true) {
++            manager.getLinkProperties(active)?.routes?.filter { it.isDefaultRoute }
++        } else null
++        val hasIpv6 = routes?.takeIf { it.isNotEmpty() }?.any { it.destination.address is Inet6Address }
++        return commands(hasIpv6, arguments)
 +    }
 +
-+    internal fun attempts(hasIpv6: Boolean): List<Pair<String, String>> =
-+        (if (hasIpv6) listOf("v6", "v4") else listOf("v4")).flatMap { family ->
-+            listOf(family to "--h3", family to "--h2")
++    internal fun commands(hasIpv6: Boolean?, arguments: List<String>): List<List<String>> =
++        attempts(hasIpv6).map { (family, transport) ->
++            // Aether's cached gateways are keyed by transport only and can override --ip.
++            arguments + listOf("--no-quick-reconnect", "--ip", family, transport, "--startup-secs", "6", "--validate-secs", "4")
 +        }
 +
++    internal fun attempts(hasIpv6: Boolean?): List<Pair<String, String>> {
++        val families = when (hasIpv6) {
++            true -> listOf("v6", "v4")
++            false -> listOf("v4")
++            null -> listOf("v4", "v6")
++        }
++        return listOf("--h2", "--h3").flatMap { transport -> families.map { it to transport } }
++    }
++
 +    fun shouldAdvance(line: String): Boolean =
-+        line.contains("MASQUE tunnel ended:") || line.contains("no usable MASQUE gateway found")
++        line.contains("MASQUE tunnel ended:") || line.contains("MASQUE tunnel closed;") ||
++            line.contains("no usable MASQUE gateway found")
 +}
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/handler/UpdateCheckerManager.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/handler/UpdateCheckerManager.kt
 index 97d3840..aa499ce 100644
@@ -705,10 +761,20 @@ index 9ff04c0..d1f8ce9 100644
  
                  val uri = FileProvider.getUriForFile(
 diff --git a/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt b/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
-index 87aa4e8..eb6e645 100644
+index 87aa4e8..1bc072c 100644
 --- a/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
 +++ b/V2rayNG/app/src/main/java/com/v2ray/ang/vm/MainViewModel.kt
-@@ -402,9 +402,7 @@ class MainViewModel(
+@@ -215,7 +215,8 @@ class MainViewModel(
+ 
+             is MainServiceEvent.StateConnecting -> {
+                 if (uiState.value.isRunning) {
+-                    _uiState.update { it.copy(status = MainStatus.Connecting(event.message)) }
++                    testRequests.invalidateCurrent()
++                    _uiState.update { it.copy(isTesting = testRequests.isTesting, status = MainStatus.Connecting(event.message)) }
+                 }
+             }
+ 
+@@ -402,9 +403,7 @@ class MainViewModel(
              is MainAction.ImportManually,
              MainAction.RestartService,
              MainAction.LocateSelectedServer,
@@ -719,6 +785,26 @@ index 87aa4e8..eb6e645 100644
                  // Handled by Activity via its onAction lambda
              }
          }
+@@ -1015,7 +1014,8 @@ class MainViewModel(
+         _uiState.update {
+             it.copy(
+                 isTesting = testRequests.isTesting,
+-                status = if (testRequests.isTesting) MainStatus.Testing
++                status = if (it.status is MainStatus.Connecting) it.status
++                else if (testRequests.isTesting) MainStatus.Testing
+                 else if (it.isRunning) MainStatus.Connected else MainStatus.Disconnected
+             )
+         }
+@@ -1078,7 +1078,8 @@ class MainViewModel(
+     }
+ 
+     fun testCurrentServerRealPing() {
+-        if (!uiState.value.isRunning) return
++        val state = uiState.value
++        if (!state.isRunning || state.status is MainStatus.Connecting) return
+         val requestId = testRequests.beginCurrent()
+         _uiState.update { it.copy(isTesting = true, status = MainStatus.Testing) }
+         testCurrentServerRealPingService(requestId)
 diff --git a/V2rayNG/app/src/main/res/drawable/ic_stat_direct.xml b/V2rayNG/app/src/main/res/drawable/ic_stat_direct.xml
 new file mode 100644
 index 0000000..38164dc
@@ -1324,10 +1410,10 @@ index f774560..1ab05a6 100644
  </shortcuts>
 diff --git a/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt b/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt
 new file mode 100644
-index 0000000..cd8fab4
+index 0000000..0bc0563
 --- /dev/null
 +++ b/V2rayNG/app/src/test/java/com/v2ray/ang/core/NeongMasqueTest.kt
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,32 @@
 +package com.v2ray.ang.core
 +
 +import org.junit.jupiter.api.Assertions.assertEquals
@@ -1337,15 +1423,57 @@ index 0000000..cd8fab4
 +
 +class NeongMasqueTest {
 +    @Test
-+    fun fallsBackWithinEachAvailableFamily() {
-+        assertEquals(listOf("v6" to "--h3", "v6" to "--h2", "v4" to "--h3", "v4" to "--h2"), NeongMasque.attempts(true))
-+        assertEquals(listOf("v4" to "--h3", "v4" to "--h2"), NeongMasque.attempts(false))
++    fun triesH2AcrossAvailableFamiliesBeforeH3() {
++        assertEquals(listOf("v6" to "--h2", "v4" to "--h2", "v6" to "--h3", "v4" to "--h3"), NeongMasque.attempts(true))
++        assertEquals(listOf("v4" to "--h2", "v4" to "--h3"), NeongMasque.attempts(false))
++        assertEquals(listOf("v4" to "--h2", "v6" to "--h2", "v4" to "--h3", "v6" to "--h3"), NeongMasque.attempts(null))
++    }
++
++    @Test
++    fun eachAttemptScansItsOwnFamilyWithoutReusingStaleGateways() {
++        val commands = NeongMasque.commands(true, listOf("--masque"))
++        assertEquals(4, commands.size)
++        commands.zip(NeongMasque.attempts(true)).forEach { (command, attempt) ->
++            assertEquals(listOf("--masque", "--no-quick-reconnect", "--ip", attempt.first, attempt.second), command.take(5))
++        }
 +    }
 +
 +    @Test
 +    fun switchesOnConfirmedTransportFailure() {
 +        assertFalse(NeongMasque.shouldAdvance("CONNECT-IP status 200"))
++        assertTrue(NeongMasque.shouldAdvance("MASQUE tunnel closed; reconnecting"))
 +        assertTrue(NeongMasque.shouldAdvance("MASQUE tunnel ended: startup timed out"))
 +        assertTrue(NeongMasque.shouldAdvance("no usable MASQUE gateway found"))
 +    }
 +}
+diff --git a/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt b/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt
+index d46047f..d194e26 100644
+--- a/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt
++++ b/V2rayNG/app/src/test/java/com/v2ray/ang/ui/main/MainViewModelServersChangedTest.kt
+@@ -197,6 +197,26 @@ class MainViewModelServersChangedTest {
+         viewModel.awaitServers("a", "c", "d")
+     }
+ 
++    @Test
++    fun pingTapsDuringWarmUpAreIgnoredAndNeverQueued() = runBlocking {
++        val source = FakeSource()
++        val viewModel = MainViewModel(mock<Application>(), SavedStateHandle(), source)
++        viewModel.awaitServers("a", "b")
++        source.events.send(MainServiceEvent.StateRunning)
++        viewModel.awaitStatus(MainStatus.Connected)
++        source.events.send(MainServiceEvent.StateConnecting("starting"))
++        viewModel.awaitStatus(MainStatus.Connecting("starting"))
++        repeat(20) { viewModel.testCurrentServerRealPing() }
++        assertEquals(0, source.currentTests.size)
++        assertFalse(viewModel.uiState.value.isTesting)
++        assertEquals(MainStatus.Connecting("starting"), viewModel.uiState.value.status)
++        source.events.send(MainServiceEvent.StateRunning)
++        viewModel.awaitStatus(MainStatus.Connected)
++        assertEquals(0, source.currentTests.size)
++        viewModel.testCurrentServerRealPing()
++        assertEquals(1, source.currentTests.size)
++    }
++
+     @Test
+     fun theCurrentServerTestTakesTheTwoRepliesOfItsOwnRequestOnly() = runBlocking {
+         // PattNG: the service answers the delay and then the IP lookup of one request. A cancel before the delay ends the
