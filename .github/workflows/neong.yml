@@ -45,6 +45,10 @@ jobs:
         run: |
           git -C mobile submodule update --init --recursive --depth 1 aether
           test "$(git -C mobile/aether rev-parse HEAD)" = d58f9d568083129ce2c767c85054021eb3ee6a38
+          git -C mobile/aether apply "$GITHUB_WORKSPACE/neom/core.patch"
+          cp neom/neom{,_score}.rs mobile/aether/aether/src/
+          rustc --edition=2021 --test neom/neom_score.rs -o "$RUNNER_TEMP/neom-tests"
+          "$RUNNER_TEMP/neom-tests"
           sed -i 's/^ABIS="armeabi-v7a arm64-v8a x86_64"$/ABIS="arm64-v8a"/' mobile/compile-aether.sh
           grep -Fx 'ABIS="arm64-v8a"' mobile/compile-aether.sh
           export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"

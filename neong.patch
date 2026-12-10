@@ -203,7 +203,7 @@ index 9d5ae99..a0cc765 100644
 +        thread(name = "neong-masque-output", isDaemon = true) {
 +            try {
 +                process.inputStream.bufferedReader().forEachLine { line ->
-+                    relay(line, "aether")
++                    if (line.contains("NEOM path=")) relay(line.substringAfter("NEOM path=").let { "NEOM path=$it" }, "aether")
 +                    if (NeongMasque.shouldAdvance(line)) failed.compareAndSet(0, NeongMasque.failureMessage(line))
 +                }
 +            } catch (e: IOException) {
@@ -383,7 +383,7 @@ index 0000000..08bc413
 +    internal fun commands(hasIpv6: Boolean?, arguments: List<String>): List<List<String>> =
 +        attempts(hasIpv6).map { (family, transport) ->
 +            // Aether's cached gateways are keyed by transport only and can override --ip.
-+            arguments + listOf("--no-quick-reconnect", "--ip", family, transport, "--startup-secs", "6", "--validate-secs", "4")
++            arguments + listOf("--no-quick-reconnect", "--ip", family, transport, "--neom-family=" + if (hasIpv6 == false) "v4" else "both", "--startup-secs", "6", "--validate-secs", "4")
 +        }
 +
 +    internal fun attempts(hasIpv6: Boolean?): List<Pair<String, String>> {

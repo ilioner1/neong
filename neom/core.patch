@@ -1,0 +1,153 @@
+--- a/aether/src/lib.rs
++++ b/aether/src/lib.rs
+@@ -19,5 +19,7 @@
+ pub mod netstack;
+ pub mod noize;
+-pub mod prober;
++mod neom;
++mod neom_score;
++pub mod prober;
+ pub mod psiphon;
+ pub mod quic;
+@@ -75,5 +77,12 @@
+ }
+ 
+-pub async fn run_with(args: Vec<String>) -> Result<()> {
++pub async fn run_with(mut args: Vec<String>) -> Result<()> {
++    let mut neom_family = None;
++    args.retain(|arg| {
++        if let Some(value) = arg.strip_prefix("--neom-family=") {
++            neom_family = Some(value.to_owned());
++            false
++        } else { true }
++    });
+     if cli::parse_args(args)? == cli::Parsed::Done {
+         return Ok(());
+@@ -262,5 +271,9 @@
+                 let _ech = tls::EchSession::start(resolve_ech().await?);
+                 let lastconn_path = lastconn_path(&config_path);
+-                run_masque(identity, listeners, lastconn_path, None).await
++                if let Some(family) = neom_family {
++                    neom::run(identity,listeners,&family).await
++                } else {
++                    run_masque(identity, listeners, lastconn_path, None).await
++                }
+             }
+             Protocol::WireGuard => {
+--- a/aether/src/socks.rs
++++ b/aether/src/socks.rs
+@@ -1231,43 +1231,75 @@
+ }
+ 
+-pub(crate) async fn relay_tunneled(
+-    sock: TcpStream,
+-    sender: TcpSender,
+-    mut from_stack: mpsc::Receiver<Vec<u8>>,
+-    linger: Duration,
+-) {
+-    let (mut rd, mut wr) = sock.into_split();
+-    let activity = Activity::new();
+-
+-    let upload = async {
+-        let mut buf = vec![0u8; RELAY_CHUNK];
+-        loop {
+-            match rd.read(&mut buf).await {
+-                Ok(0) | Err(_) => break,
+-                Ok(n) => {
+-                    if sender.send(buf[..n].to_vec()).await.is_err() {
+-                        return;
+-                    }
+-                    crate::stats::add_up(n);
+-                    activity.touch();
+-                }
+-            }
+-        }
+-        sender.close().await;
+-    };
+-
+-    let download = async {
+-        while let Some(chunk) = from_stack.recv().await {
+-            if wr.write_all(&chunk).await.is_err() {
+-                return;
+-            }
+-            crate::stats::add_down(chunk.len());
+-            activity.touch();
+-        }
+-        let _ = wr.shutdown().await;
+-    };
+-
+-    relay_halves(upload, download, &activity, linger).await;
+-}
++pub(crate) async fn relay_tunneled(
++    sock: TcpStream,
++    sender: TcpSender,
++    from_stack: mpsc::Receiver<Vec<u8>>,
++    linger: Duration,
++) {
++    relay_counted(sock, sender, from_stack, linger, None).await;
++}
++
++async fn relay_counted(
++    sock: TcpStream,
++    sender: TcpSender,
++    mut from_stack: mpsc::Receiver<Vec<u8>>,
++    linger: Duration,
++    traffic: Option<&crate::neom::Traffic>,
++) {
++    let (mut rd, mut wr) = sock.into_split();
++    let activity = Activity::new();
++
++    let upload = async {
++        let mut buf = vec![0u8; RELAY_CHUNK];
++        loop {
++            match rd.read(&mut buf).await {
++                Ok(0) | Err(_) => break,
++                Ok(n) => {
++                    if sender.send(buf[..n].to_vec()).await.is_err() {
++                        return;
++                    }
++                    if let Some(t) = traffic { t.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed); }
++                    crate::stats::add_up(n);
++                    activity.touch();
++                }
++            }
++        }
++        sender.close().await;
++    };
++
++    let download = async {
++        while let Some(chunk) = from_stack.recv().await {
++            if wr.write_all(&chunk).await.is_err() {
++                return;
++            }
++            if let Some(t) = traffic { t.down.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed); }
++            crate::stats::add_down(chunk.len());
++            activity.touch();
++        }
++        let _ = wr.shutdown().await;
++    };
++
++    relay_halves(upload, download, &activity, linger).await;
++}
++pub(crate) async fn neom_connect(mut sock: TcpStream, stack: StackHandle, lease: crate::neom::Lease) -> Result<()> {
++    let (cmd,target,port) = tokio::time::timeout(HANDSHAKE_TIMEOUT,read_request(&mut sock)).await
++        .map_err(|_| AetherError::Other("SOCKS request timed out".into()))??;
++    if cmd != CMD_CONNECT {
++        reply(&mut sock,REP_NOT_SUPPORTED).await?;
++        return Ok(());
++    }
++    let connection = tokio::time::timeout(Duration::from_secs(15),async {
++        let ip = resolve(&stack,target).await?;
++        stack.open_tcp(SocketAddr::new(ip,port)).await
++    }).await;
++    let Ok(Ok(conn)) = connection else {
++        reply(&mut sock,REP_GENERAL).await?;
++        return Ok(());
++    };
++    reply_bound(&mut sock,"0.0.0.0:0".parse().unwrap()).await?;
++    let (sender,rx) = conn.into_split();
++    relay_counted(sock,sender,rx,half_close_linger(),Some(&lease.0)).await;
++    Ok(())
++}
+ 
+ async fn relay_direct(client: TcpStream, remote: TcpStream, linger: Duration) {
