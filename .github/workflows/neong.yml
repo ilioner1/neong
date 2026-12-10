@@ -2,7 +2,7 @@ name: Build neong ARM64
 
 on:
   push:
-    branches: [main]
+    branches: [main, neom-development]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -37,10 +37,19 @@ jobs:
           curl -fSL --retry 3 -o "$lib/libv2ray.aar" https://github.com/patterniha/AndroidLibXrayLite/releases/download/v26.12.8/libv2ray.aar
           curl -fSL --retry 3 -o pattng-arm64.apk https://github.com/patterniha/PattNG/releases/download/2.4.5-P81/PattNG_2.4.5-P81_arm64-v8a.apk
           printf '%s\n' '636dca17b549a37ed62e65a3c2f65ee7587d4f020423b092e970d928eb0e4fb7  pattng-arm64.apk' | sha256sum -c -
-          for native in libaether.so libhev-socks5-tunnel.so libhevsockstun.so libpsiphon-tunnel-core.so liblyrebird.so; do
+          for native in libhev-socks5-tunnel.so libhevsockstun.so libpsiphon-tunnel-core.so liblyrebird.so; do
             unzip -p pattng-arm64.apk "lib/arm64-v8a/$native" > "$lib/arm64-v8a/$native"
             test -s "$lib/arm64-v8a/$native"
           done
+      - name: Compile pinned Aether executable for Android ARM64
+        run: |
+          git -C mobile submodule update --init --recursive --depth 1 aether
+          test "$(git -C mobile/aether rev-parse HEAD)" = d58f9d568083129ce2c767c85054021eb3ee6a38
+          sed -i 's/^ABIS="armeabi-v7a arm64-v8a x86_64"$/ABIS="arm64-v8a"/' mobile/compile-aether.sh
+          grep -Fx 'ABIS="arm64-v8a"' mobile/compile-aether.sh
+          export NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+          bash mobile/compile-aether.sh
+          install -m 755 mobile/libs-aether/arm64-v8a/libaether.so mobile/V2rayNG/app/libs/arm64-v8a/libaether.so
       - name: Run unit tests and assemble ARM64 debug APK
         working-directory: mobile/V2rayNG
         run: |
@@ -60,6 +69,13 @@ jobs:
           if grep -E '^lib/[^/]+/' apk-entries.txt | grep -v '^lib/arm64-v8a/'; then
             exit 1
           fi
+          unzip -p neong-arm64-v8a.apk lib/arm64-v8a/libaether.so > packaged-aether
+          # AGP may strip debug symbols; compare the executable code section.
+          objcopy="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy"
+          "$objcopy" --dump-section .text=compiled.text mobile/libs-aether/arm64-v8a/libaether.so
+          "$objcopy" --dump-section .text=packaged.text packaged-aether
+          test -s compiled.text
+          cmp compiled.text packaged.text
           sha256sum neong-arm64-v8a.apk > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
@@ -70,6 +86,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
     permissions:
